@@ -6,7 +6,6 @@ on:
 
 permissions:
   contents: write
-  actions: write
 
 jobs:
   bootstrap:
@@ -24,35 +23,22 @@ jobs:
           set -euo pipefail
           curl -fsSL -A "GitHubActions-Coda" --retry 3 "https://aka.doubaocdn.com/s/E57QVmVy04" -o /tmp/v2-recipe.tar.gz
           echo "a2107ece22aec0222a19233c6e3643884a053c3dcf780963deb501723bdd494a  /tmp/v2-recipe.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/v2-recipe.tar.gz -C "$GITHUB_WORKSPACE"
-          cd "$GITHUB_WORKSPACE"
+          rm -rf /tmp/v2-unpack && mkdir -p /tmp/v2-unpack
+          tar -xzf /tmp/v2-recipe.tar.gz -C /tmp/v2-unpack
+          cd /tmp/v2-unpack
           echo "91227f699aa68bebdb6306daf9776f71e0b5a4c811f7ecc299e469402dc7f13b  patches/01-v2-motion.patch" | sha256sum -c -
-          test -f .github/workflows/build-ios-v2.yml
-          test -f scripts/report-status.sh
 
-      - name: Remove bootstrap and commit clean V2 recipe
+      - name: Commit non-workflow V2 files only
         run: |
           set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/patches" "$GITHUB_WORKSPACE/scripts"
+          cp /tmp/v2-unpack/patches/01-v2-motion.patch "$GITHUB_WORKSPACE/patches/01-v2-motion.patch"
+          cp /tmp/v2-unpack/scripts/report-status.sh "$GITHUB_WORKSPACE/scripts/report-status.sh"
+          cp /tmp/v2-unpack/README.md "$GITHUB_WORKSPACE/README.md"
           cd "$GITHUB_WORKSPACE"
-          rm -f .github/workflows/bootstrap-patch.yml
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -A
+          git add patches/01-v2-motion.patch scripts/report-status.sh README.md
           git status
-          git commit -m "feat: install V2 full-page motion background patch and build recipe"
+          git commit -m "feat: add sha256-verified V2 motion patch, status script and README"
           git push origin HEAD:ios-v1-build
-
-      - name: Trigger V2 build workflow
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          for i in 1 2 3 4 5; do
-            if gh workflow run build-ios-v2.yml --repo "$GITHUB_REPOSITORY" --ref ios-v1-build; then
-              break
-            fi
-            sleep 5
-            if [ "$i" = "5" ]; then exit 1; fi
-          done
-          sleep 6
-          gh run list --repo "$GITHUB_REPOSITORY" --workflow build-ios-v2.yml --limit 3
