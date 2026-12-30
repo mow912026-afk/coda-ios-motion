@@ -106,81 +106,81 @@ index 96c63f5..30571bc 100644
                    secondaryTextByLineIndex[lineIndex] == nil else {
                  continue
              }
-+diff --git a/Sources/Coda/Core/Storage/OfflineMetadataStore.swift b/Sources/Coda/Core/Storage/OfflineMetadataStore.swift
-+index ae2f05d..c11f105 100644
-+--- a/Sources/Coda/Core/Storage/OfflineMetadataStore.swift
-++++ b/Sources/Coda/Core/Storage/OfflineMetadataStore.swift
-+@@ -21,7 +21,7 @@ struct OfflineLyrics: Codable, Sendable {
-+     var savedAt: Date
-+ 
-+     /// Current schema version for newly stored lyrics.
-+-    static let currentVersion = 2
-++    static let currentVersion = 3
-+     /// Found lyrics are asked again after a month; "none found" after a day.
-+     static let lifetime: TimeInterval = 30 * 24 * 3600
-+     static let missLifetime: TimeInterval = 24 * 3600
-+diff --git a/Sources/Coda/Core/Storage/SettingsManager.swift b/Sources/Coda/Core/Storage/SettingsManager.swift
-+index 549ec3e..cfd0213 100644
-+--- a/Sources/Coda/Core/Storage/SettingsManager.swift
-++++ b/Sources/Coda/Core/Storage/SettingsManager.swift
-+@@ -241,6 +241,7 @@ final class SettingsManager: ObservableObject {
-+         static let motionCoverV2Netease = "settings.motionCoverV2.netease"
-+         static let motionCoverV2QQ = "settings.motionCoverV2.qq"
-+         static let motionCoverV2Migrated = "settings.motionCoverV2.migrated"
-++        static let backgroundMotionIntensity = "settings.backgroundMotionIntensity"
-+         static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
-+         static let mixWithOtherApps = "settings.mixWithOtherApps"
-+         static let shakeToRotate = "settings.shakeToRotate"
-+@@ -482,6 +483,13 @@ final class SettingsManager: ObservableObject {
-+         didSet { RunLog.setting("动态封面-QQ音乐", oldValue, motionCoverQQEnabled); UserDefaults.standard.set(motionCoverQQEnabled, forKey: Keys.motionCoverV2QQ) }
-+     }
-+ 
-++    @Published var backgroundMotionIntensity: BackgroundMotionIntensity {
-++        didSet {
-++            RunLog.setting("背景律动强度", oldValue.rawValue, backgroundMotionIntensity.rawValue)
-++            UserDefaults.standard.set(backgroundMotionIntensity.rawValue, forKey: Keys.backgroundMotionIntensity)
-++        }
-++    }
-++
-+     /// Shake the device to flip between portrait and landscape, even with
-+     /// the system orientation lock on.
-+     @Published var shakeToRotate: Bool {
-+@@ -579,6 +587,7 @@ final class SettingsManager: ObservableObject {
-+         motionCoverAppleMusicEnabled = defaults.object(forKey: Keys.motionCoverV2AppleMusic) as? Bool ?? true
-+         motionCoverNeteaseEnabled = defaults.object(forKey: Keys.motionCoverV2Netease) as? Bool ?? true
-+         motionCoverQQEnabled = defaults.object(forKey: Keys.motionCoverV2QQ) as? Bool ?? true
-++        backgroundMotionIntensity = defaults.string(forKey: Keys.backgroundMotionIntensity).flatMap(BackgroundMotionIntensity.init(rawValue:)) ?? .medium
-+         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
-+         #endif
-+         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
-+@@ -593,3 +602,30 @@ final class SettingsManager: ObservableObject {
-+         )
-+     }
-+ }
-++
-++
-++/// Strength of beat-driven motion in the fluid background.
-++/// `soft` keeps the original upstream motion parameters pixel-for-pixel.
-++enum BackgroundMotionIntensity: String, CaseIterable, Identifiable, Sendable {
-++    case soft
-++    case medium
-++    case strong
-++
-++    var id: String { rawValue }
-++
-++    var title: String {
-++        switch self {
-++        case .soft: return "柔和"
-++        case .medium: return "适中"
-++        case .strong: return "明显"
-++        }
-++    }
-++
-++    var shaderMode: Float {
-++        switch self {
-++        case .soft: return 0
-++        case .medium: return 1
-++        case .strong: return 2
-++        }
-++    }
-++}
+diff --git a/Sources/Coda/Core/Storage/OfflineMetadataStore.swift b/Sources/Coda/Core/Storage/OfflineMetadataStore.swift
+index ae2f05d..c11f105 100644
+--- a/Sources/Coda/Core/Storage/OfflineMetadataStore.swift
++++ b/Sources/Coda/Core/Storage/OfflineMetadataStore.swift
+@@ -21,7 +21,7 @@ struct OfflineLyrics: Codable, Sendable {
+     var savedAt: Date
+ 
+     /// Current schema version for newly stored lyrics.
+-    static let currentVersion = 2
++    static let currentVersion = 3
+     /// Found lyrics are asked again after a month; "none found" after a day.
+     static let lifetime: TimeInterval = 30 * 24 * 3600
+     static let missLifetime: TimeInterval = 24 * 3600
+diff --git a/Sources/Coda/Core/Storage/SettingsManager.swift b/Sources/Coda/Core/Storage/SettingsManager.swift
+index 549ec3e..cfd0213 100644
+--- a/Sources/Coda/Core/Storage/SettingsManager.swift
++++ b/Sources/Coda/Core/Storage/SettingsManager.swift
+@@ -241,6 +241,7 @@ final class SettingsManager: ObservableObject {
+         static let motionCoverV2Netease = "settings.motionCoverV2.netease"
+         static let motionCoverV2QQ = "settings.motionCoverV2.qq"
+         static let motionCoverV2Migrated = "settings.motionCoverV2.migrated"
++        static let backgroundMotionIntensity = "settings.backgroundMotionIntensity"
+         static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
+         static let mixWithOtherApps = "settings.mixWithOtherApps"
+         static let shakeToRotate = "settings.shakeToRotate"
+@@ -482,6 +483,13 @@ final class SettingsManager: ObservableObject {
+         didSet { RunLog.setting("动态封面-QQ音乐", oldValue, motionCoverQQEnabled); UserDefaults.standard.set(motionCoverQQEnabled, forKey: Keys.motionCoverV2QQ) }
+     }
+ 
++    @Published var backgroundMotionIntensity: BackgroundMotionIntensity {
++        didSet {
++            RunLog.setting("背景律动强度", oldValue.rawValue, backgroundMotionIntensity.rawValue)
++            UserDefaults.standard.set(backgroundMotionIntensity.rawValue, forKey: Keys.backgroundMotionIntensity)
++        }
++    }
++
+     /// Shake the device to flip between portrait and landscape, even with
+     /// the system orientation lock on.
+     @Published var shakeToRotate: Bool {
+@@ -579,6 +587,7 @@ final class SettingsManager: ObservableObject {
+         motionCoverAppleMusicEnabled = defaults.object(forKey: Keys.motionCoverV2AppleMusic) as? Bool ?? true
+         motionCoverNeteaseEnabled = defaults.object(forKey: Keys.motionCoverV2Netease) as? Bool ?? true
+         motionCoverQQEnabled = defaults.object(forKey: Keys.motionCoverV2QQ) as? Bool ?? true
++        backgroundMotionIntensity = defaults.string(forKey: Keys.backgroundMotionIntensity).flatMap(BackgroundMotionIntensity.init(rawValue:)) ?? .medium
+         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
+         #endif
+         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
+@@ -593,3 +602,30 @@ final class SettingsManager: ObservableObject {
+         )
+     }
+ }
++
++
++/// Strength of beat-driven motion in the fluid background.
++/// `soft` keeps the original upstream motion parameters pixel-for-pixel.
++enum BackgroundMotionIntensity: String, CaseIterable, Identifiable, Sendable {
++    case soft
++    case medium
++    case strong
++
++    var id: String { rawValue }
++
++    var title: String {
++        switch self {
++        case .soft: return "柔和"
++        case .medium: return "适中"
++        case .strong: return "明显"
++        }
++    }
++
++    var shaderMode: Float {
++        switch self {
++        case .soft: return 0
++        case .medium: return 1
++        case .strong: return 2
++        }
++    }
++}

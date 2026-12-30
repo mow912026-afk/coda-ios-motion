@@ -66,94 +66,94 @@ index 5d406c6..a74cbc7 100644
 +    }
 +}
 +diff --git a/Sources/Coda/Core/Player/AudioSpectrum.swift b/Sources/Coda/Core/Player/AudioSpectrum.swift
-+index 23d41df..e7e7cf6 100644
-+--- a/Sources/Coda/Core/Player/AudioSpectrum.swift
-++++ b/Sources/Coda/Core/Player/AudioSpectrum.swift
-+@@ -72,6 +72,12 @@ final class AudioSpectrum {
-+         store.onsets.take(now: Self.uptimeSeconds())
-+     }
-+ 
-++    /// Pure kick (`bass`, 40–120 Hz) and snare/transient (`melody`, 2–5 kHz) peaks
-++    /// for the background beat modes (`medium` / `strong`).
-++    func takeBackgroundBeats() -> SpectrumOnsetMailbox.Peaks {
-++        store.backgroundBeats.take(now: Self.uptimeSeconds())
-++    }
-++
-+     nonisolated static func uptimeSeconds() -> TimeInterval {
-+         TimeInterval(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1_000_000_000
-+     }
-+@@ -217,6 +223,13 @@ private final class SpectrumStore: @unchecked Sendable {
-+     private let rise: UnsafeMutablePointer<Float>
-+     private let detectors: UnsafeMutablePointer<SpectrumOnsetDetector>
-+     let onsets = SpectrumOnsetMailbox()
-++    /// Separate mailbox and detectors for background beat pulses so bar-band
-++    /// detectors (used by equalizer bars and the original soft background) never change.
-++    let backgroundBeats = SpectrumOnsetMailbox()
-++    private var kickDetector = SpectrumOnsetDetector()
-++    private var snareDetector = SpectrumOnsetDetector()
-++    private var pendingKick: Float = 0
-++    private var pendingSnare: Float = 0
-+     private var pendingBass: Float = 0
-+     private var pendingMelody: Float = 0
-+     private var hopCounter = 0
-+@@ -316,9 +329,14 @@ private final class SpectrumStore: @unchecked Sendable {
-+         hopCounter = 0
-+         previousMagnitudes.update(repeating: 0, count: Self.binCount)
-+         for i in 0..<AudioSpectrum.bandCount { detectors[i] = SpectrumOnsetDetector() }
-++        kickDetector = SpectrumOnsetDetector()
-++        snareDetector = SpectrumOnsetDetector()
-++        pendingKick = 0
-++        pendingSnare = 0
-+         pendingBass = 0
-+         pendingMelody = 0
-+         _ = onsets.take(now: AudioSpectrum.uptimeSeconds())
-++        _ = backgroundBeats.take(now: AudioSpectrum.uptimeSeconds())
-+         liveFlag.pointee = 0
-+     }
-+ 
-+@@ -546,6 +564,8 @@ private final class SpectrumStore: @unchecked Sendable {
-+ 
-+         pendingBass *= expf(-dt / 0.15)
-+         pendingMelody *= expf(-dt / 0.15)
-++        pendingKick *= expf(-dt / 0.16)
-++        pendingSnare *= expf(-dt / 0.14)
-+         for i in 0..<Self.totalBands {
-+             let lo = Int(binLo[i])
-+             let hi = Int(binHi[i])
-+@@ -570,6 +590,24 @@ private final class SpectrumStore: @unchecked Sendable {
-+                 let onset = detectors[i].advance(flux: flux, audible: db > Self.silenceDB, delta: dt)
-+                 if i == 0 { pendingBass = max(pendingBass, onset) }
-+                 if i == 1 || i == 2 { pendingMelody = max(pendingMelody, onset) }
-++            } else if i == 4 || i == 8 {
-++                // Background band index 4 = 40–120 Hz (pure kick drum fundamental),
-++                // index 8 = 2–5 kHz (snare crack / hi-hat transient).
-++                let length = vDSP_Length(hi - lo + 1)
-++                var zero: Float = 0
-++                var flux: Float = 0
-++                vDSP_vsub(previousMagnitudes.advanced(by: lo), 1, compressed.advanced(by: lo), 1,
-++                          rise.advanced(by: lo), 1, length)
-++                vDSP_vthres(rise.advanced(by: lo), 1, &zero, rise.advanced(by: lo), 1, length)
-++                vDSP_sve(rise.advanced(by: lo), 1, &flux, length)
-++                flux /= Float(hi - lo + 1)
-++                if i == 4 {
-++                    let onset = kickDetector.advance(flux: flux, audible: db > Self.silenceDB, delta: dt)
-++                    pendingKick = max(pendingKick, onset)
-++                } else {
-++                    let onset = snareDetector.advance(flux: flux, audible: db > Self.silenceDB, delta: dt)
-++                    pendingSnare = max(pendingSnare, onset)
-++                }
-+             }
-+ 
-+             // Move the window's edges toward what this band is actually doing:
-+@@ -610,6 +648,11 @@ private final class SpectrumStore: @unchecked Sendable {
-+             pendingBass = 0
-+             pendingMelody = 0
-+         }
-++        if backgroundBeats.publish(bass: pendingKick, melody: pendingSnare,
-++                                   now: AudioSpectrum.uptimeSeconds()) {
-++            pendingKick = 0
-++            pendingSnare = 0
-++        }
-+         if sawSignal { liveFlag.pointee = 1 }
-+     }
-+ }
+index 23d41df..e7e7cf6 100644
+--- a/Sources/Coda/Core/Player/AudioSpectrum.swift
++++ b/Sources/Coda/Core/Player/AudioSpectrum.swift
+@@ -72,6 +72,12 @@ final class AudioSpectrum {
+         store.onsets.take(now: Self.uptimeSeconds())
+     }
+ 
++    /// Pure kick (`bass`, 40–120 Hz) and snare/transient (`melody`, 2–5 kHz) peaks
++    /// for the background beat modes (`medium` / `strong`).
++    func takeBackgroundBeats() -> SpectrumOnsetMailbox.Peaks {
++        store.backgroundBeats.take(now: Self.uptimeSeconds())
++    }
++
+     nonisolated static func uptimeSeconds() -> TimeInterval {
+         TimeInterval(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1_000_000_000
+     }
+@@ -217,6 +223,13 @@ private final class SpectrumStore: @unchecked Sendable {
+     private let rise: UnsafeMutablePointer<Float>
+     private let detectors: UnsafeMutablePointer<SpectrumOnsetDetector>
+     let onsets = SpectrumOnsetMailbox()
++    /// Separate mailbox and detectors for background beat pulses so bar-band
++    /// detectors (used by equalizer bars and the original soft background) never change.
++    let backgroundBeats = SpectrumOnsetMailbox()
++    private var kickDetector = SpectrumOnsetDetector()
++    private var snareDetector = SpectrumOnsetDetector()
++    private var pendingKick: Float = 0
++    private var pendingSnare: Float = 0
+     private var pendingBass: Float = 0
+     private var pendingMelody: Float = 0
+     private var hopCounter = 0
+@@ -316,9 +329,14 @@ private final class SpectrumStore: @unchecked Sendable {
+         hopCounter = 0
+         previousMagnitudes.update(repeating: 0, count: Self.binCount)
+         for i in 0..<AudioSpectrum.bandCount { detectors[i] = SpectrumOnsetDetector() }
++        kickDetector = SpectrumOnsetDetector()
++        snareDetector = SpectrumOnsetDetector()
++        pendingKick = 0
++        pendingSnare = 0
+         pendingBass = 0
+         pendingMelody = 0
+         _ = onsets.take(now: AudioSpectrum.uptimeSeconds())
++        _ = backgroundBeats.take(now: AudioSpectrum.uptimeSeconds())
+         liveFlag.pointee = 0
+     }
+ 
+@@ -546,6 +564,8 @@ private final class SpectrumStore: @unchecked Sendable {
+ 
+         pendingBass *= expf(-dt / 0.15)
+         pendingMelody *= expf(-dt / 0.15)
++        pendingKick *= expf(-dt / 0.16)
++        pendingSnare *= expf(-dt / 0.14)
+         for i in 0..<Self.totalBands {
+             let lo = Int(binLo[i])
+             let hi = Int(binHi[i])
+@@ -570,6 +590,24 @@ private final class SpectrumStore: @unchecked Sendable {
+                 let onset = detectors[i].advance(flux: flux, audible: db > Self.silenceDB, delta: dt)
+                 if i == 0 { pendingBass = max(pendingBass, onset) }
+                 if i == 1 || i == 2 { pendingMelody = max(pendingMelody, onset) }
++            } else if i == 4 || i == 8 {
++                // Background band index 4 = 40–120 Hz (pure kick drum fundamental),
++                // index 8 = 2–5 kHz (snare crack / hi-hat transient).
++                let length = vDSP_Length(hi - lo + 1)
++                var zero: Float = 0
++                var flux: Float = 0
++                vDSP_vsub(previousMagnitudes.advanced(by: lo), 1, compressed.advanced(by: lo), 1,
++                          rise.advanced(by: lo), 1, length)
++                vDSP_vthres(rise.advanced(by: lo), 1, &zero, rise.advanced(by: lo), 1, length)
++                vDSP_sve(rise.advanced(by: lo), 1, &flux, length)
++                flux /= Float(hi - lo + 1)
++                if i == 4 {
++                    let onset = kickDetector.advance(flux: flux, audible: db > Self.silenceDB, delta: dt)
++                    pendingKick = max(pendingKick, onset)
++                } else {
++                    let onset = snareDetector.advance(flux: flux, audible: db > Self.silenceDB, delta: dt)
++                    pendingSnare = max(pendingSnare, onset)
++                }
+             }
+ 
+             // Move the window's edges toward what this band is actually doing:
+@@ -610,6 +648,11 @@ private final class SpectrumStore: @unchecked Sendable {
+             pendingBass = 0
+             pendingMelody = 0
+         }
++        if backgroundBeats.publish(bass: pendingKick, melody: pendingSnare,
++                                   now: AudioSpectrum.uptimeSeconds()) {
++            pendingKick = 0
++            pendingSnare = 0
++        }
+         if sawSignal { liveFlag.pointee = 1 }
+     }
+ }
