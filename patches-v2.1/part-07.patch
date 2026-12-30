@@ -91,7 +91,7 @@ index 44624fc..9987acb 100644
          }
 @@ -882,7 +898,8 @@ private struct AppleMusicLyricRow: View, Equatable {
                  .opacity(0.78)
-                 if settings.showLyricsTranslation && let translation = background.translation {
+                 if settings.showLyricsTranslation, let translation = background.translation {
                      Text(translation)
 -                        .font(annotationFont)
 +                        .font(backgroundTranslationFont)
@@ -101,7 +101,7 @@ index 44624fc..9987acb 100644
                  }
 @@ -903,9 +920,10 @@ private struct AppleMusicLyricRow: View, Equatable {
                  )
-                 if settings.showLyricsTranslation && let translation = line.translation {
+                 if settings.showLyricsTranslation, let translation = line.translation {
                      Text(translation)
 -                        .font(annotationFont)
 -                        .padding(.top, 7)

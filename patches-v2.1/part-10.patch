@@ -1,0 +1,107 @@
+diff --git a/Sources/Coda/Features/Player/LyricText.swift b/Sources/Coda/Features/Player/LyricText.swift
+index 128b09f..2227f21 100644
+--- a/Sources/Coda/Features/Player/LyricText.swift
++++ b/Sources/Coda/Features/Player/LyricText.swift
+@@ -19,20 +19,46 @@ struct LyricText: View {
+     var alphas: [Double]?
+     /// Typeset plain lines with Core Text, matching the karaoke overlay's wrapping.
+     var coreTextLayout = false
++    /// Net text width for balanced breaking; nil keeps natural wrapping.
++    var balancedWidth: CGFloat? = nil
++    /// Line-to-line spacing ratio inside a wrapped lyric line.
++    var lineSpacingRatio: CGFloat = 0
+ 
+     @EnvironmentObject private var settings: SettingsManager
+ 
++    private var furiganaActive: Bool {
++        settings.lyricsAnnotation == .furigana && line.furigana != nil
++    }
++
++    private func displaySegments() -> [RubySegment] {
++        let base: [RubySegment]
++        if furiganaActive, let furigana = line.furigana {
++            base = furigana
++        } else {
++            base = [RubySegment(line.text)]
++        }
++        guard let balancedWidth, balancedWidth > 0 else { return base }
++        return LyricBalancedLayout.segments(base: base, size: size, weight: weight.platform,
++                                            rounded: rounded, maxWidth: balancedWidth)
++    }
++
++    private var balancedPlainText: String {
++        displaySegments().map(\.text).joined()
++    }
++
+     var body: some View {
+-        if settings.lyricsAnnotation == .furigana, let furigana = line.furigana {
++        if furiganaActive {
++            let segments = displaySegments()
+             RubyText(
+-                segments: furigana,
++                segments: segments,
+                 size: size,
+                 weight: weight,
+                 color: color,
+                 rubyColor: color.opacity(0.72),
+                 alignment: alignment,
+                 rounded: rounded,
+-                alphas: alphas
++                alphas: alphas,
++                lineSpacingRatio: lineSpacingRatio
+             )
+             // The line is glyphs in a `Canvas`, which carries no text for
+             // VoiceOver to read. Stand in the plain lyric; the readings are a
+@@ -53,22 +79,24 @@ struct LyricText: View {
+             // wipe's own alpha when β = (α − 0.28) / 0.72. `Self.alphas` in
+             // NowPlayingView is where that floor is defined.
+             RubyText(
+-                segments: [RubySegment(line.text)],
++                segments: displaySegments(),
+                 size: size,
+                 weight: weight,
+                 color: color.opacity(0.28),
+                 alignment: alignment,
+-                rounded: rounded
++                rounded: rounded,
++                lineSpacingRatio: lineSpacingRatio
+             )
+             .overlay {
+                 RubyText(
+-                    segments: [RubySegment(line.text)],
++                    segments: displaySegments(),
+                     size: size,
+                     weight: weight,
+                     color: color,
+                     alignment: alignment,
+                     rounded: rounded,
+-                    alphas: alphas.map { max(0, ($0 - 0.28) / 0.72) }
++                    alphas: alphas.map { max(0, ($0 - 0.28) / 0.72) },
++                    lineSpacingRatio: lineSpacingRatio
+                 )
+             }
+             // Keep the per-frame wipe inside this row's own geometry: without
+@@ -80,18 +108,20 @@ struct LyricText: View {
+             .accessibilityRepresentation { Text(line.text.isEmpty ? "♪" : line.text) }
+         } else if coreTextLayout {
+             RubyText(
+-                segments: [RubySegment(line.text)],
++                segments: displaySegments(),
+                 size: size,
+                 weight: weight,
+                 color: color,
+                 alignment: alignment,
+-                rounded: rounded
++                rounded: rounded,
++                lineSpacingRatio: lineSpacingRatio
+             )
+             .accessibilityRepresentation { Text(line.text.isEmpty ? "♪" : line.text) }
+         } else {
+-            Text(line.text.isEmpty ? "♪" : line.text)
++            Text(line.text.isEmpty ? "♪" : (balancedWidth != nil ? balancedPlainText : line.text))
+                 .font(.system(size: size, weight: weight, design: rounded ? .rounded : .default))
+                 .foregroundStyle(color)
++                .lineSpacing(size * lineSpacingRatio)
+         }
+     }
+ }
