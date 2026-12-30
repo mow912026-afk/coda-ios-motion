@@ -1,0 +1,1620 @@
+diff --git a/Sources/Coda/Core/MotionCover/MotionBackgroundResolverV2.swift b/Sources/Coda/Core/MotionCover/MotionBackgroundResolverV2.swift
+new file mode 100644
+index 0000000..ac27441
+--- /dev/null
++++ b/Sources/Coda/Core/MotionCover/MotionBackgroundResolverV2.swift
+@@ -0,0 +1,451 @@
++import CryptoKit
++import Foundation
++
++struct MotionTrackQuery: Sendable {
++    let target: RecordingTarget
++    let title: String
++    let mainArtist: String
++    let albumName: String
++    let providerRaw: String
++    let trackID: Int
++    let qqMid: String?
++    let qqAlbumMID: String?
++    let trackKey: String
++
++    init(track: Track) {
++        target = RecordingTarget(track: track)
++        title = track.name
++        mainArtist = track.artists.first?.name ?? ""
++        albumName = track.album.name
++        providerRaw = track.provider.rawValue
++        trackID = track.id
++        qqMid = track.platformSong?.qq?.mid
++        qqAlbumMID = track.platformSong?.qq?.albumMID
++        trackKey = track.platformSong?.identityKey ?? "\(track.provider.rawValue)-\(track.id)"
++    }
++
++    var fileToken: String {
++        let digest = SHA256.hash(data: Data(trackKey.utf8))
++        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
++    }
++}
++
++enum ExtraMotionSource: String, Sendable {
++    case ncm, qq
++}
++
++struct MotionSourceFlags: Sendable {
++    var am: Bool
++    var ncm: Bool
++    var qq: Bool
++}
++
++/// Local cache for NetEase / QQ dynamic-cover MP4s (V2 directory, isolated from
++/// both Apple Music's store and V1's `extra/` + `extra-index.json`).
++/// MP4s are cached permanently once downloaded (CDN `vkey` / `videoPlayUrl`
++/// expiry does not matter after download). "No video" negative cache is kept
++/// short (18h on disk, 2min in memory for network errors) and per-source so a
++/// NetEase miss never suppresses QQ or vice versa.
++actor V2ExtraCoverStore {
++    static let shared = V2ExtraCoverStore()
++
++    private struct Entry: Codable {
++        var fileName: String
++        var size: Int
++        var savedAt: TimeInterval
++        var lastUsed: TimeInterval
++    }
++
++    private struct IndexFile: Codable {
++        var entries: [String: Entry]
++        var misses: [String: TimeInterval]
++    }
++
++    private let directory: URL
++    private let indexURL: URL
++    private let maxFiles = 220
++    private let maxBytes: Int64 = 320 * 1024 * 1024
++    private let missTTL: TimeInterval = 18 * 3600
++    private let failureTTL: TimeInterval = 120
++
++    private var entries: [String: Entry] = [:]
++    private var misses: [String: TimeInterval] = [:]
++    private var memoryFailures: [String: TimeInterval] = [:]
++    private var inflight: [String: Task<URL?, Never>] = [:]
++    private let session: URLSession
++
++    init() {
++        directory = CodaPaths.motionCovers.appendingPathComponent("v2-extra", isDirectory: true)
++        indexURL = directory.appendingPathComponent("v2-index.json")
++        let cfg = URLSessionConfiguration.ephemeral
++        cfg.urlCache = nil
++        cfg.httpShouldSetCookies = false
++        cfg.timeoutIntervalForRequest = 20
++        cfg.timeoutIntervalForResource = 45
++        session = URLSession(configuration: cfg)
++        if let loaded = Self.readIndex(from: indexURL) {
++            entries = loaded.entries
++            misses = loaded.misses
++        }
++    }
++
++    func cached(source: ExtraMotionSource, query: MotionTrackQuery) -> URL? {
++        let key = source.rawValue + "|" + query.trackKey
++        guard let entry = entries[key] else { return nil }
++        let fileURL = directory.appendingPathComponent(entry.fileName)
++        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
++              let size = (attrs[.size] as? NSNumber)?.int64Value, size > 1024 else {
++            entries.removeValue(forKey: key)
++            saveIndex()
++            return nil
++        }
++        entries[key]?.lastUsed = Date().timeIntervalSince1970
++        return fileURL
++    }
++
++    func video(source: ExtraMotionSource, query: MotionTrackQuery) async -> URL? {
++        if let hit = cached(source: source, query: query) { return hit }
++        let key = source.rawValue + "|" + query.trackKey
++        let now = Date().timeIntervalSince1970
++
++        if let failAt = memoryFailures[key], now - failAt < failureTTL { return nil }
++        if let missAt = misses[key], now - missAt < missTTL { return nil }
++
++        if let existing = inflight[key] { return await existing.value }
++        let task = Task { [weak self] () -> URL? in
++            guard let self else { return nil }
++            return await self.performLookup(source: source, query: query)
++        }
++        inflight[key] = task
++        let result = await task.value
++        inflight[key] = nil
++        return result
++    }
++
++    // MARK: - Lookup + download
++
++    private func performLookup(source: ExtraMotionSource, query: MotionTrackQuery) async -> URL? {
++        let key = source.rawValue + "|" + query.trackKey
++        let now = Date().timeIntervalSince1970
++
++        switch source {
++        case .ncm:
++            let urls: [URL]
++            do {
++                urls = try await NcmMotionClientV2.shared.videoURLs(for: query)
++            } catch {
++                memoryFailures[key] = now
++                return nil
++            }
++            guard !urls.isEmpty else {
++                misses[key] = now
++                saveIndex()
++                return nil
++            }
++            let candidates = urls.map { MotionDownloadCandidate(fileName: "ncm_\(query.fileToken).mp4", urls: [$0]) }
++            return await downloadFirst(candidates, key: key, query: query)
++        case .qq:
++            let outcome = await QQMotionClientV2.lookup(for: query)
++            switch outcome {
++            case .candidates(let candidates):
++                return await downloadFirst(candidates, key: key, query: query)
++            case .empty:
++                misses[key] = now
++                saveIndex()
++                return nil
++            case .failed:
++                memoryFailures[key] = now
++                return nil
++            }
++        }
++    }
++
++    private func downloadFirst(_ candidates: [MotionDownloadCandidate], key: String, query: MotionTrackQuery) async -> URL? {
++        let fm = FileManager.default
++        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
++
++        for candidate in candidates.prefix(8) {
++            for url in candidate.urls.prefix(4) {
++                guard !Task.isCancelled else { return nil }
++                var request = URLRequest(url: url)
++                request.cachePolicy = .reloadIgnoringLocalCacheData
++                request.timeoutInterval = 25
++                guard let (tempURL, response) = try? await session.download(for: request),
++                      let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
++                      Self.isValidMP4(at: tempURL) else { continue }
++
++                // Prefer a stable file name per (source, track); QQ candidates of
++                // distinct vids keep their vid-specific name to avoid clobbering
++                // a file another source still references.
++                let finalName = candidate.fileName
++                let finalURL = directory.appendingPathComponent(finalName)
++                if fm.fileExists(atPath: finalURL.path) { try? fm.removeItem(at: finalURL) }
++                do {
++                    try fm.moveItem(at: tempURL, to: finalURL)
++                } catch {
++                    continue
++                }
++                if let sizeNum = try? fm.attributesOfItem(atPath: finalURL.path)[.size] as? NSNumber, sizeNum.int64Value > 0 {
++                    // Remove previous file for this track key if name changed.
++                    if let old = entries[key], old.fileName != finalName,
++                       !entries.contains(where: { $0.key != key && $0.value.fileName == old.fileName }) {
++                        try? fm.removeItem(at: directory.appendingPathComponent(old.fileName))
++                    }
++                    let now = Date().timeIntervalSince1970
++                    entries[key] = Entry(fileName: finalName, size: Int(sizeNum.int64Value), savedAt: now, lastUsed: now)
++                    misses.removeValue(forKey: key)
++                    memoryFailures.removeValue(forKey: key)
++                    pruneIfNeeded()
++                    saveIndex()
++                    return finalURL
++                }
++            }
++        }
++
++        // Downloaded URLs were found, but none downloaded cleanly (expired
++        // links or slow network): short in-memory retry only, no long disk miss.
++        memoryFailures[key] = Date().timeIntervalSince1970
++        return nil
++    }
++
++    private static func isValidMP4(at url: URL) -> Bool {
++        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
++              let size = (attrs[.size] as? NSNumber)?.int64Value,
++              size > 1024, size <= 30 * 1024 * 1024,
++              let handle = try? FileHandle(forReadingFrom: url) else { return false }
++        defer { try? handle.close() }
++        guard let head = try? handle.read(upToCount: 64), head.count >= 12 else { return false }
++        return head.range(of: Data("ftyp".utf8)) != nil
++    }
++
++    // MARK: - Index & pruning
++
++    private nonisolated static func readIndex(from url: URL) -> (entries: [String: Entry], misses: [String: TimeInterval])? {
++        guard let data = try? Data(contentsOf: url),
++              let decoded = try? JSONDecoder().decode(IndexFile.self, from: data) else { return nil }
++        return (decoded.entries, decoded.misses)
++    }
++
++    private func saveIndex() {
++        let snapshot = IndexFile(entries: entries, misses: misses)
++        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        if let data = try? JSONEncoder().encode(snapshot) {
++            try? data.write(to: indexURL, options: .atomic)
++        }
++    }
++
++    private func pruneIfNeeded() {
++        let sorted = entries.sorted { $0.value.lastUsed < $1.value.lastUsed }
++        var total = sorted.reduce(Int64(0)) { $0 + Int64($1.value.size) }
++        var removed = false
++        for (key, entry) in sorted {
++            if entries.count <= maxFiles && total <= maxBytes { break }
++            // Do not delete files downloaded very recently.
++            if Date().timeIntervalSince1970 - entry.savedAt < 3600 { continue }
++            let stillUsed = entries.contains { $0.key != key && $0.value.fileName == entry.fileName }
++            if !stillUsed {
++                try? FileManager.default.removeItem(at: directory.appendingPathComponent(entry.fileName))
++            }
++            entries.removeValue(forKey: key)
++            total -= Int64(entry.size)
++            removed = true
++        }
++        if removed { saveIndex() }
++    }
++}
++
++// MARK: - Coordinator bridging AM (upstream store) and NCM / QQ (V2 store)
++
++@MainActor
++enum MotionBackgroundResolverV2 {
++    enum Source: Equatable, Sendable {
++        case am, ncm, qq
++
++        var label: String {
++            switch self {
++            case .am: return "Apple Music"
++            case .ncm: return "网易云音乐"
++            case .qq: return "QQ音乐"
++            }
++        }
++    }
++
++    static func currentFlags() -> MotionSourceFlags {
++        let s = SettingsManager.shared
++        return MotionSourceFlags(
++            am: s.motionCoverAppleMusicEnabled,
++            ncm: s.motionCoverNeteaseEnabled,
++            qq: s.motionCoverQQEnabled
++        )
++    }
++
++    static func preferredOrder(providerRaw: String, flags: MotionSourceFlags) -> [Source] {
++        let base: [Source]
++        if providerRaw == "qq" {
++            base = [.qq, .ncm, .am]
++        } else if providerRaw == "netease" {
++            base = [.ncm, .qq, .am]
++        } else {
++            base = [.am, .qq, .ncm]
++        }
++        return base.filter { source in
++            switch source {
++            case .am: return flags.am
++            case .ncm: return flags.ncm
++            case .qq: return flags.qq
++            }
++        }
++    }
++
++    static func cached(for track: Track) async -> URL? {
++        let flags = currentFlags()
++        let query = MotionTrackQuery(track: track)
++        for source in preferredOrder(providerRaw: query.providerRaw, flags: flags) {
++            switch source {
++            case .am:
++                if let url = MotionCoverStore.shared.cached(for: track) { return url }
++            case .ncm:
++                if let url = await V2ExtraCoverStore.shared.cached(source: .ncm, query: query) { return url }
++            case .qq:
++                if let url = await V2ExtraCoverStore.shared.cached(source: .qq, query: query) { return url }
++            }
++        }
++        return nil
++    }
++
++    static func video(for track: Track) async -> URL? {
++        let flags = currentFlags()
++        let query = MotionTrackQuery(track: track)
++        let order = preferredOrder(providerRaw: query.providerRaw, flags: flags)
++        guard !order.isEmpty else { return nil }
++
++        // Local hits return immediately without starting any network race.
++        if let hit = await cached(for: track) { return hit }
++        if Task.isCancelled { return nil }
++
++        let context = MotionRaceContext()
++        let stream = AsyncStream<URL> { continuation in
++            context.attach(continuation)
++
++            // Start enabled sources in preference order: the first starts right
++            // away; fallbacks join after a short hedge delay (or immediately if
++            // the preferred source finishes with no video). First local MP4 wins.
++            for (index, source) in order.enumerated() {
++                Task { [weak context] in
++                    guard let context else { return }
++                    defer {
++                        if index == 0 { context.markPreferredDone() }
++                        context.markSourceCompleted(total: order.count)
++                    }
++                    if index > 0 {
++                        let maxDelayMs = index == 1 ? 1000 : 1700
++                        var waited = 0
++                        while waited < maxDelayMs {
++                            if context.isPreferredDone || context.isFinished { break }
++                            try? await Task.sleep(nanoseconds: 80_000_000)
++                            waited += 80
++                        }
++                    }
++                    if context.isFinished { return }
++
++                    var found: URL? = nil
++                    switch source {
++                    case .am:
++                        found = await MotionCoverStore.shared.video(for: track)
++                    case .ncm:
++                        found = await V2ExtraCoverStore.shared.video(source: .ncm, query: query)
++                    case .qq:
++                        found = await V2ExtraCoverStore.shared.video(source: .qq, query: query)
++                    }
++
++                    guard let found else { return }
++                    if context.emitWinner(found, label: source.label) {
++                        RunLog.info(.playback, "动态背景命中 \(source.label)：\(track.name)")
++                    }
++                }
++            }
++
++            // Overall cap for this play attempt; slower background downloads
++            // still finish into disk cache and will hit instantly next time.
++            let watchdog = Task { [weak context] in
++                try? await Task.sleep(nanoseconds: 18_000_000_000)
++                context?.finishEmpty()
++            }
++            continuation.onTermination = { _ in
++                watchdog.cancel()
++            }
++        }
++
++        return await withTaskCancellationHandler {
++            for await url in stream {
++                return url
++            }
++            return nil
++        } onCancel: {
++            context.finishEmpty()
++        }
++    }
++}
++
++/// Thread-safe latch for the hedged race: only the first winner is delivered,
++/// and cancellation immediately terminates the stream.
++private final class MotionRaceContext: @unchecked Sendable {
++    private let lock = NSLock()
++    private var continuation: AsyncStream<URL>.Continuation?
++    private var finished = false
++    private var preferredDone = false
++    private var completedCount = 0
++
++    func attach(_ continuation: AsyncStream<URL>.Continuation) {
++        lock.lock()
++        defer { lock.unlock() }
++        self.continuation = continuation
++        if finished { continuation.finish() }
++    }
++
++    var isFinished: Bool {
++        lock.lock()
++        defer { lock.unlock() }
++        return finished
++    }
++
++    var isPreferredDone: Bool {
++        lock.lock()
++        defer { lock.unlock() }
++        return preferredDone
++    }
++
++    func markPreferredDone() {
++        lock.lock()
++        defer { lock.unlock() }
++        preferredDone = true
++    }
++
++    func emitWinner(_ url: URL, label: String) -> Bool {
++        _ = label
++        lock.lock()
++        defer { lock.unlock() }
++        guard !finished, let continuation else { return false }
++        finished = true
++        continuation.yield(url)
++        continuation.finish()
++        return true
++    }
++
++    func markSourceCompleted(total: Int) {
++        lock.lock()
++        defer { lock.unlock() }
++        completedCount += 1
++        guard !finished, completedCount >= total else { return }
++        finished = true
++        continuation?.finish()
++    }
++
++    func finishEmpty() {
++        lock.lock()
++        defer { lock.unlock() }
++        guard !finished else { return }
++        finished = true
++        continuation?.finish()
++    }
++}
+diff --git a/Sources/Coda/Core/MotionCover/NcmMotionClientV2.swift b/Sources/Coda/Core/MotionCover/NcmMotionClientV2.swift
+new file mode 100644
+index 0000000..d266d5c
+--- /dev/null
++++ b/Sources/Coda/Core/MotionCover/NcmMotionClientV2.swift
+@@ -0,0 +1,577 @@
++import CommonCrypto
++import CryptoKit
++import Foundation
++import zlib
++
++/// Shared primitives for NetEase XEAPI/EAPI and form/JSON encoding.
++/// XEAPI protocol reference: NeteaseCloudMusicApiEnhanced/api-enhanced (MIT)
++/// and GuitaristRin/Ncrust (MIT) specification; see ThirdPartyNotices/MotionCoverV2.md.
++enum MotionV2Crypto {
++    static let staticKey = Data([
++        0xab, 0x1d, 0x5a, 0x43, 0x0f, 0x6b, 0xb0, 0x4a, 0x3f, 0x01, 0xe8, 0x1d, 0xdd, 0x72, 0xbd, 0x91,
++        0x6d, 0x5c, 0xe5, 0x91, 0x24, 0x8a, 0xc1, 0x28, 0x71, 0x48, 0x06, 0xd7, 0xf8, 0xfb, 0x1b, 0x84,
++    ])
++    static let eapiKey = Data("e82ckenh8dichen8".utf8)
++    static let signKey = Data("mUHCwVNWJbunMqAHf5MImuirT6plvs6VSFW62MGHstFQxhBGdEoIhLItH3djc4+FB/OKty3+lL2rGeoFBpVe5g==".utf8)
++    static let androidUA = "NeteaseMusic/9.5.61.260802021928(9005061);Dalvik/2.1.0 (Linux; U; Android 12; HBN-AL00 Build/cd737a2.0)"
++
++    static func pkcs7Pad(_ data: Data) -> Data {
++        let n = 16 - data.count % 16
++        var out = data
++        out.append(contentsOf: Array(repeating: UInt8(n), count: n))
++        return out
++    }
++
++    static func aesECB(_ data: Data, key: Data, encrypt: Bool) -> Data? {
++        let input = encrypt ? pkcs7Pad(data) : data
++        let cap = input.count + 32
++        var out = Data(count: cap)
++        var moved = 0
++        let status: CCCryptorStatus = input.withUnsafeBytes { ip in
++            out.withUnsafeMutableBytes { op in
++                key.withUnsafeBytes { kp in
++                    CCCrypt(
++                        encrypt ? CCOperation(kCCEncrypt) : CCOperation(kCCDecrypt),
++                        CCAlgorithm(kCCAlgorithmAES),
++                        CCOptions(kCCOptionECBMode),
++                        kp.baseAddress, key.count, nil,
++                        ip.baseAddress, input.count,
++                        op.baseAddress, cap, &moved
++                    )
++                }
++            }
++        }
++        guard status == kCCSuccess else { return nil }
++        var result = Data(out.prefix(moved))
++        if !encrypt {
++            guard let pad = result.last, pad >= 1, pad <= 16, result.count >= Int(pad) else { return nil }
++            result.removeLast(Int(pad))
++        }
++        return result
++    }
++
++    static func gunzip(_ data: Data) -> Data? {
++        guard data.count >= 2, data[0] == 0x1f, data[1] == 0x8b else { return data }
++        var stream = z_stream()
++        guard inflateInit2_(&stream, 47, zlibVersion(), Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
++        defer { inflateEnd(&stream) }
++        var out = Data(capacity: max(data.count * 4, 4096))
++        let chunk = 16_384
++        var buffer = [UInt8](repeating: 0, count: chunk)
++        return data.withUnsafeBytes { rawPtr -> Data? in
++            stream.next_in = UnsafeMutablePointer(mutating: rawPtr.bindMemory(to: UInt8.self).baseAddress)
++            stream.avail_in = uInt(data.count)
++            while true {
++                let status: Int32 = buffer.withUnsafeMutableBufferPointer { bp -> Int32 in
++                    stream.next_out = bp.baseAddress
++                    stream.avail_out = uInt(chunk)
++                    return inflate(&stream, Z_NO_FLUSH)
++                }
++                let produced = chunk - Int(stream.avail_out)
++                if produced > 0 { out.append(contentsOf: buffer[0..<produced]) }
++                if status == Z_STREAM_END { return out }
++                if status != Z_OK { return nil }
++            }
++        }
++    }
++
++    static func formEscape(_ string: String) -> String {
++        let allowed = Set(Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789*-_.".utf8))
++        var out = ""
++        for byte in Array(string.utf8) {
++            if byte == 32 {
++                out.append("+")
++            } else if allowed.contains(byte) {
++                out.append(Character(UnicodeScalar(byte)))
++            } else {
++                out.append(String(format: "%%%02X", Int(byte)))
++            }
++        }
++        return out
++    }
++
++    static func formEncode(_ pairs: [(String, String)]) -> String {
++        pairs.map { "\(formEscape($0.0))=\(formEscape($0.1))" }.joined(separator: "&")
++    }
++
++    static func jsonString(_ string: String) -> String {
++        var out = "\""
++        for scalar in string.unicodeScalars {
++            switch scalar {
++            case "\"": out += "\\\""
++            case "\\": out += "\\\\"
++            case "\n": out += "\\n"
++            case "\r": out += "\\r"
++            case "\t": out += "\\t"
++            default:
++                if scalar.value < 0x20 {
++                    out += String(format: "\\u%04x", scalar.value)
++                } else {
++                    out.unicodeScalars.append(scalar)
++                }
++            }
++        }
++        return out + "\""
++    }
++
++    static func uriComponent(_ string: String) -> String {
++        var allowed = CharacterSet.alphanumerics
++        allowed.insert(charactersIn: "-_.!~*'()")
++        return string.addingPercentEncoding(withAllowedCharacters: allowed) ?? string
++    }
++
++    static func randomHex(_ byteCount: Int) -> String {
++        var bytes = [UInt8](repeating: 0, count: byteCount)
++        _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
++        return bytes.map { String(format: "%02x", $0) }.joined()
++    }
++
++    static func base64URLNoPad(_ data: Data) -> String {
++        data.base64EncodedString()
++            .replacingOccurrences(of: "+", with: "-")
++            .replacingOccurrences(of: "/", with: "_")
++            .replacingOccurrences(of: "=", with: "")
++    }
++}
++
++enum NcmLookupFailure: Error {
++    case network, badPayload, httpStatus(Int), guestUnavailable
++}
++
++/// Pure-Swift NetEase guest session, XEAPI search and EAPI dynamic-cover lookup.
++/// Guest token (`MUSIC_A`) and its bound `deviceId` are persisted to disk so
++/// launches don't re-register. Looks up only strictly matched recordings and
++/// checks multiple candidates instead of giving up after the first one.
++actor NcmMotionClientV2 {
++    static let shared = NcmMotionClientV2()
++
++    private struct GuestState: Codable {
++        var deviceId: String
++        var musicA: String
++        var nmtid: String
++    }
++
++    private struct PublicKeyState {
++        var publicKeyB64: String
++        var version: String
++        var sk: String
++    }
++
++    private struct HTTPReply {
++        var status: Int
++        var headers: [String: Any]
++        var body: Data
++        var cookies: [String: String]
++    }
++
++    private var deviceId: String
++    private let nuid: String
++    private let nnidBase: String
++    private let wnmcid: String
++    private var nmtid: String
++    private var musicA = ""
++    private var pk: PublicKeyState?
++    private var ssid = ""
++    private var sskey = ""
++    private var didLoadSavedGuest = false
++    private var lastRegisterAttemptAt: Date?
++
++    private let session: URLSession
++    private let guestFileURL: URL
++
++    init() {
++        deviceId = (0..<52).map { _ in "0123456789ABCDEF".randomElement()! }.map(String.init).joined()
++        nuid = MotionV2Crypto.randomHex(32)
++        nnidBase = MotionV2Crypto.randomHex(32)
++        wnmcid = (0..<6).map { _ in "abcdefghijklmnopqrstuvwxyz".randomElement()! }.map(String.init).joined()
++        nmtid = "00O" + MotionV2Crypto.randomHex(19)
++
++        let cfg = URLSessionConfiguration.ephemeral
++        cfg.urlCache = nil
++        cfg.httpShouldSetCookies = false
++        cfg.httpCookieAcceptPolicy = .never
++        cfg.timeoutIntervalForRequest = 12
++        cfg.timeoutIntervalForResource = 30
++        session = URLSession(configuration: cfg)
++        guestFileURL = CodaPaths.networkCache.appendingPathComponent("ncm-guest-v2.json")
++    }
++
++    // MARK: - Public lookup
++
++    /// Returns up to several fresh `videoPlayUrl` candidates (already upgraded
++    /// to https). Callers must download promptly: links live about 25 minutes.
++    func videoURLs(for query: MotionTrackQuery) async throws -> [URL] {
++        try await ensureGuest()
++
++        var tried = Set<String>()
++        var orderedURLs: [URL] = []
++        func appendURL(_ raw: String) {
++            let https = raw.hasPrefix("http://") ? "https://" + String(raw.dropFirst(7)) : raw
++            guard let url = URL(string: https), let host = url.host?.lowercased(),
++                  host.hasSuffix("music.126.net") || host.hasSuffix("music.163.com") else { return }
++            if !orderedURLs.contains(url) { orderedURLs.append(url) }
++        }
++
++        // 1) NetEase-native track: query its own song id directly (exact hit).
++        if query.providerRaw == "netease", query.trackID > 0 {
++            let sid = String(query.trackID)
++            tried.insert(sid)
++            if let vp = try await dynamicCoverURL(songId: sid) {
++                appendURL(vp)
++                if !orderedURLs.isEmpty { return orderedURLs }
++            }
++        }
++
++        // 2) Cross-source search (or alternate version): precise query with album
++        // first because NetEase hides rights-restricted originals from broad
++        // keyword search, then plain "<title> <artist>".
++        var queries: [String] = []
++        if !query.albumName.isEmpty, !query.mainArtist.isEmpty {
++            queries.append("\(query.title) \(query.mainArtist) \(query.albumName)")
++        }
++        if !query.mainArtist.isEmpty {
++            queries.append("\(query.title) \(query.mainArtist)")
++        } else {
++            queries.append(query.title)
++        }
++
++        var scoredIDs: [(score: Double, id: String)] = []
++        var seenIDs = Set<String>()
++        for (qi, keyword) in queries.enumerated() {
++            guard !Task.isCancelled else { return orderedURLs }
++            let songs = try await searchSongs(keyword, limit: 12)
++            for song in songs {
++                guard let idNum = song["id"] as? NSNumber, idNum.intValue > 0 else { continue }
++                let sid = idNum.stringValue
++                guard !tried.contains(sid), !seenIDs.contains(sid) else { continue }
++                let name = (song["name"] as? String) ?? ""
++                let artists = ((song["ar"] as? [[String: Any]]) ?? []).compactMap { $0["name"] as? String }
++                let album = (song["al"] as? [String: Any])?["name"] as? String
++                let ms = (song["dt"] as? NSNumber)?.doubleValue ?? 0
++                guard let score = RecordingMatcher.score(
++                    title: name, artists: artists, album: album,
++                    duration: ms > 0 ? ms / 1000.0 : nil,
++                    target: query.target, policy: .playback
++                ) else { continue }
++                seenIDs.insert(sid)
++                scoredIDs.append((score, sid))
++            }
++            // If the precise query already produced strict candidates, no need
++            // to run the broader fallback query.
++            if !scoredIDs.isEmpty { break }
++            if qi == 0 { try? await Task.sleep(nanoseconds: 250_000_000) }
++        }
++
++        if scoredIDs.isEmpty { return [] }
++        scoredIDs.sort { $0.score > $1.score }
++        let candidateIDs = scoredIDs.prefix(4).map(\.id)
++        var gotAnyResponse = false
++        for (index, sid) in candidateIDs.enumerated() {
++            tried.insert(sid)
++            do {
++                if let vp = try await dynamicCoverURL(songId: sid) {
++                    appendURL(vp)
++                    gotAnyResponse = true
++                    if !orderedURLs.isEmpty { break }
++                } else {
++                    gotAnyResponse = true
++                }
++            } catch {
++                // Try next candidate; only fail the source if every call failed.
++            }
++            if index < candidateIDs.count - 1 {
++                try? await Task.sleep(nanoseconds: 150_000_000)
++            }
++        }
++        guard gotAnyResponse else { throw NcmLookupFailure.network }
++        return orderedURLs
++    }
++
++    // MARK: - Guest session
++
++    private func ensureGuest(forceRefresh: Bool = false) async throws {
++        loadSavedGuestIfNeeded()
++        if !forceRefresh, !musicA.isEmpty { return }
++        if let last = lastRegisterAttemptAt, Date().timeIntervalSince(last) < 5 {
++            if !musicA.isEmpty { return }
++            throw NcmLookupFailure.guestUnavailable
++        }
++        lastRegisterAttemptAt = Date()
++        try await registerAnonymous()
++        saveGuest()
++    }
++
++    private func loadSavedGuestIfNeeded() {
++        guard !didLoadSavedGuest else { return }
++        didLoadSavedGuest = true
++        guard let data = try? Data(contentsOf: guestFileURL),
++              let saved = try? JSONDecoder().decode(GuestState.self, from: data),
++              !saved.musicA.isEmpty, saved.deviceId.count == 52 else { return }
++        deviceId = saved.deviceId
++        musicA = saved.musicA
++        if !saved.nmtid.isEmpty { nmtid = saved.nmtid }
++    }
++
++    private func saveGuest() {
++        guard !musicA.isEmpty else { return }
++        let state = GuestState(deviceId: deviceId, musicA: musicA, nmtid: nmtid)
++        try? FileManager.default.createDirectory(at: guestFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
++        if let data = try? JSONEncoder().encode(state) {
++            try? data.write(to: guestFileURL, options: .atomic)
++        }
++    }
++
++    private func registerAnonymous() async throws {
++        let idKey = Array("3go8&$8*3*3h0k(2)2".utf8) // 19-byte key; modulo must use idKey.count
++        let devBytes = Array(deviceId.utf8)
++        let mixed = Data((0..<devBytes.count).map { i in devBytes[i] ^ idKey[i % idKey.count] })
++        let innerMD5 = Insecure.MD5.hash(data: mixed).withUnsafeBytes { Data($0) }.base64EncodedString()
++            .replacingOccurrences(of: "+", with: "-")
++            .replacingOccurrences(of: "/", with: "_")
++        let username = Data("\(deviceId) \(innerMD5)".utf8).base64EncodedString()
++
++        for attempt in 0..<2 {
++            if let json = try? await xeapi("/api/register/anonimous", params: [("username", username), ("e_r", "false")]),
++               (json["code"] as? NSNumber)?.intValue == 200, !musicA.isEmpty {
++                return
++            }
++            ssid = ""
++            sskey = ""
++            _ = try? await fetchPublicKey(force: true)
++            if attempt == 0 { try? await Task.sleep(nanoseconds: 800_000_000) }
++        }
++        throw NcmLookupFailure.guestUnavailable
++    }
++
++    // MARK: - EAPI dynamic-cover
++
++    private func dynamicCoverURL(songId: String, isRetry: Bool = false) async throws -> String? {
++        if musicA.isEmpty { try await ensureGuest() }
++        let uri = "/api/songplay/dynamic-cover"
++        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
++        let build = String(nowMs / 1000)
++        let reqID = "\(nowMs)_\(Int.random(in: 1000...9999))"
++
++        // Insertion order of `header` fields must match the client layout.
++        let headerJSON = "{\"osver\":\"Microsoft-Windows-10-Professional-build-19045-64bit\","
++            + "\"deviceId\":\(MotionV2Crypto.jsonString(deviceId)),\"os\":\"pc\","
++            + "\"appver\":\"3.1.17.204416\",\"versioncode\":\"140\",\"mobilename\":\"\","
++            + "\"buildver\":\"\(build)\",\"resolution\":\"1920x1080\",\"__csrf\":\"\",\"channel\":\"netease\","
++            + "\"requestId\":\"\(reqID)\",\"MUSIC_A\":\(MotionV2Crypto.jsonString(musicA)),"
++            + "\"NMTID\":\(MotionV2Crypto.jsonString(nmtid))}"
++        let text = "{\"songId\":\(MotionV2Crypto.jsonString(songId)),\"e_r\":false,\"header\":\(headerJSON)}"
++
++        // MD5 via CryptoKit (no deprecated CommonCrypto warning).
++        let digest = Insecure.MD5.hash(data: Data("nobody\(uri)use\(text)md5forencrypt".utf8))
++            .map { String(format: "%02x", $0) }.joined()
++        let plain = "\(uri)-36cd479b6b5-\(text)-36cd479b6b5-\(digest)"
++        guard let encrypted = MotionV2Crypto.aesECB(Data(plain.utf8), key: MotionV2Crypto.eapiKey, encrypt: true) else {
++            throw NcmLookupFailure.badPayload
++        }
++        let paramsHex = encrypted.map { String(format: "%02X", $0) }.joined()
++
++        let cookiePairs: [(String, String)] = [
++            ("osver", "Microsoft-Windows-10-Professional-build-19045-64bit"), ("deviceId", deviceId),
++            ("os", "pc"), ("appver", "3.1.17.204416"), ("versioncode", "140"), ("mobilename", ""),
++            ("buildver", build), ("resolution", "1920x1080"), ("__csrf", ""), ("channel", "netease"),
++            ("requestId", reqID), ("MUSIC_A", musicA), ("NMTID", nmtid),
++        ]
++        let cookie = cookiePairs.map { "\(MotionV2Crypto.uriComponent($0.0))=\(MotionV2Crypto.uriComponent($0.1))" }.joined(separator: "; ")
++        let reply = try await post(
++            "https://interfacepc.music.163.com/eapi/songplay/dynamic-cover",
++            headers: [
++                "User-Agent": "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)",
++                "Content-Type": "application/x-www-form-urlencoded",
++                "Cookie": cookie,
++            ],
++            body: "params=\(paramsHex)"
++        )
++        var plainBytes = reply.body
++        if plainBytes.first != UInt8(ascii: "{") {
++            plainBytes = MotionV2Crypto.aesECB(reply.body, key: MotionV2Crypto.eapiKey, encrypt: false) ?? reply.body
++        }
++        guard let json = (try? JSONSerialization.jsonObject(with: plainBytes)) as? [String: Any] else {
++            throw NcmLookupFailure.badPayload
++        }
++        let code = (json["code"] as? NSNumber)?.intValue ?? -1
++        if code == 301 || code == 403 || code == 400 {
++            if isRetry { throw NcmLookupFailure.guestUnavailable }
++            musicA = ""
++            try await ensureGuest(forceRefresh: true)
++            return try await dynamicCoverURL(songId: songId, isRetry: true)
++        }
++        guard code == 200 else { throw NcmLookupFailure.badPayload }
++        guard let data = json["data"] as? [String: Any],
++              let vp = data["videoPlayUrl"] as? String,
++              !vp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
++            return nil
++        }
++        return vp
++    }
++
++    // MARK: - XEAPI search
++
++    private func searchSongs(_ keyword: String, limit: Int) async throws -> [[String: Any]] {
++        let params: [(String, String)] = [("s", keyword), ("type", "1"), ("limit", "\(limit)"), ("offset", "0"), ("e_r", "true")]
++        for attempt in 0..<2 {
++            if let json = try? await xeapi("/api/cloudsearch/pc", params: params) {
++                let code = (json["code"] as? NSNumber)?.intValue ?? -1
++                if code == 200, let result = json["result"] as? [String: Any], let songs = result["songs"] as? [[String: Any]] {
++                    return songs
++                }
++            }
++            // Expired session keys or rotated server keys: drop session and retry once.
++            ssid = ""
++            sskey = ""
++            if attempt == 0 { _ = try? await fetchPublicKey(force: true) }
++        }
++        throw NcmLookupFailure.badPayload
++    }
++
++    private func fetchPublicKey(force: Bool) async throws -> PublicKeyState {
++        if !force, let pk { return pk }
++        let nonce = (0..<16).map { _ in String(Int.random(in: 0...9)) }.joined()
++        let ts = String(Int(Date().timeIntervalSince1970 * 1000))
++        let signature = Data(HMAC<SHA256>.authenticationCode(for: Data((ts + nonce).utf8), using: SymmetricKey(data: MotionV2Crypto.signKey))).base64EncodedString()
++        let pairs: [(String, String)] = [
++            ("appVersion", "9.5.61"), ("currentKeyVersion", ""), ("deviceId", deviceId), ("nonce", nonce),
++            ("os", "android"), ("requestType", "active"), ("signature", signature),
++            ("t1", ""), ("t2", ""), ("timestamp", ts), ("uid", ""),
++        ]
++        let reply = try await post(
++            "https://interface.music.163.com/api/bsr/sk/get",
++            headers: ["User-Agent": MotionV2Crypto.androidUA, "Content-Type": "application/x-www-form-urlencoded", "Cookie": "deviceId=\(deviceId)"],
++            body: MotionV2Crypto.formEncode(pairs)
++        )
++        guard let json = (try? JSONSerialization.jsonObject(with: reply.body)) as? [String: Any],
++              (json["code"] as? NSNumber)?.intValue == 200,
++              let data = json["data"] as? [String: Any],
++              let encryptedB64 = data["encryptedData"] as? String,
++              let encrypted = Data(base64Encoded: encryptedB64),
++              let plain = MotionV2Crypto.aesECB(encrypted, key: MotionV2Crypto.staticKey, encrypt: false),
++              let obj = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any],
++              let pub = obj["publicKey"] as? String,
++              let sk = obj["sk"] as? String else {
++            throw NcmLookupFailure.badPayload
++        }
++        let version: String
++        if let s = obj["version"] as? String {
++            version = s
++        } else if let n = obj["version"] as? NSNumber {
++            version = n.stringValue
++        } else {
++            version = "\(obj["version"] ?? "")"
++        }
++        let next = PublicKeyState(publicKeyB64: pub, version: version, sk: sk)
++        pk = next
++        return next
++    }
++
++    private func xeapi(_ uri: String, params: [(String, String)]) async throws -> [String: Any]? {
++        let keyState = try await fetchPublicKey(force: false)
++        let hasSession = !sskey.isEmpty
++        let dynamicKey: Data = hasSession ? Data(sskey.utf8) : Data((0..<16).map { _ in UInt8.random(in: 0...255) })
++
++        let content = MotionV2Crypto.formEncode(params.filter { $0.0 != "e_r" })
++        var plain = "{"
++        if !content.isEmpty { plain += "\"content\":\(MotionV2Crypto.jsonString(content))," }
++        plain += "\"queryString\":\"e_r=true\"}"
++
++        guard let inner = MotionV2Crypto.aesECB(Data(plain.utf8), key: MotionV2Crypto.staticKey, encrypt: true) else { return nil }
++        let r16 = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
++        let innerArr = Array(inner), rArr = Array(r16)
++        var xored = [UInt8](repeating: 0, count: innerArr.count)
++        for i in 0..<innerArr.count { xored[i] = innerArr[i] ^ rArr[i & 15] }
++        let rot = innerArr.isEmpty ? 0 : Int(rArr[0] & 15) % xored.count
++        let mid = r16 + Data(xored[rot...]) + Data(xored[..<rot])
++        guard let cData = MotionV2Crypto.aesECB(mid, key: dynamicKey, encrypt: true) else { return nil }
++
++        let eph = Curve25519.KeyAgreement.PrivateKey()
++        let ephPub = eph.publicKey.rawRepresentation
++        guard let pubData = Data(base64Encoded: keyState.publicKeyB64),
++              let peer = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: pubData),
++              let shared = try? eph.sharedSecretFromKeyAgreement(with: peer).withUnsafeBytes({ Data($0) }) else { return nil }
++        let prk = Data(HMAC<SHA256>.authenticationCode(for: shared, using: SymmetricKey(data: Data(count: 32))))
++        let aesKey16 = Data(HMAC<SHA256>.authenticationCode(for: ephPub + Data([1]), using: SymmetricKey(data: prk)).prefix(16))
++        let nonceObj = AES.GCM.Nonce()
++        let iv = nonceObj.withUnsafeBytes { Data($0) }
++        let sealPlain = Data("\(dynamicKey.base64EncodedString())|android|\(keyState.sk)".utf8)
++        guard let sealed = try? AES.GCM.seal(sealPlain, using: SymmetricKey(data: aesKey16), nonce: nonceObj) else { return nil }
++        let sData = ephPub + iv + sealed.ciphertext + sealed.tag
++        guard let rData = MotionV2Crypto.aesECB(Data("\(keyState.version)|\(hasSession ? ssid : "")".utf8), key: MotionV2Crypto.staticKey, encrypt: true) else { return nil }
++
++        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
++        let nowSec = String(nowMs / 1000)
++        let nnid = MotionV2Crypto.uriComponent("\(nnidBase),\(nowMs)")
++        let cookie = [
++            "__remember_me=true", "ntes_kaola_ad=1", "_ntes_nuid=\(nuid)", "_ntes_nnid=\(nnid)",
++            "WNMCID=\(wnmcid).\(nowMs).01.0", "WEVNSM=1.0.0", "osver=16", "deviceId=\(deviceId)",
++            "os=android", "channel=netease", "appver=9.1.65", "NMTID=\(nmtid)", "MUSIC_A=\(musicA)",
++            "buildver=\(nowSec)", "sDeviceId=\(deviceId)",
++        ].joined(separator: "; ")
++
++        let headers: [String: String] = [
++            "Cookie": cookie, "User-Agent": MotionV2Crypto.androidUA, "X-Client-Enc-State": "ENCRYPTED",
++            "x-aeapi": "true", "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
++            "x-deviceid": deviceId, "x-os": "android", "x-osver": "16", "x-appver": "9.1.65",
++            "x-sdeviceid": deviceId, "x-buildver": nowSec,
++        ]
++        let body = MotionV2Crypto.formEncode([
++            ("C", MotionV2Crypto.base64URLNoPad(cData)),
++            ("S", sData.base64EncodedString()),
++            ("R", rData.base64EncodedString()),
++        ])
++        let path = String(uri.dropFirst(5))
++        let reply = try await post("https://interface3.music.163.com/xeapi/\(path)", headers: headers, body: body)
++
++        if let sid = reply.headers["x-encr-ssid"] as? String, let skey = reply.headers["x-encr-sskey"] as? String,
++           !sid.isEmpty, !skey.isEmpty {
++            ssid = sid
++            sskey = skey
++        }
++        for (name, value) in reply.cookies {
++            if name == "MUSIC_A" && !value.isEmpty { musicA = value }
++            if name == "NMTID" && !value.isEmpty { nmtid = value }
++        }
++
++        guard let decrypted = MotionV2Crypto.aesECB(reply.body, key: MotionV2Crypto.eapiKey, encrypt: false) else { return nil }
++        var jsonData = MotionV2Crypto.gunzip(decrypted) ?? decrypted
++        if jsonData.first != UInt8(ascii: "{"),
++           let text = String(data: decrypted, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
++           let b64 = Data(base64Encoded: text),
++           let gunzipped = MotionV2Crypto.gunzip(b64) {
++            jsonData = gunzipped
++        }
++        return (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any]
++    }
++
++    private func post(_ urlString: String, headers: [String: String], body: String) async throws -> HTTPReply {
++        guard let url = URL(string: urlString) else { throw NcmLookupFailure.network }
++        var request = URLRequest(url: url)
++        request.httpMethod = "POST"
++        request.cachePolicy = .reloadIgnoringLocalCacheData
++        for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
++        request.httpBody = body.data(using: .utf8)
++
++        let (data, response): (Data, URLResponse)
++        do {
++            (data, response) = try await session.data(for: request)
++        } catch {
++            throw NcmLookupFailure.network
++        }
++        guard let http = response as? HTTPURLResponse else { throw NcmLookupFailure.badPayload }
++        guard (200..<300).contains(http.statusCode) else { throw NcmLookupFailure.httpStatus(http.statusCode) }
++
++        var cookies: [String: String] = [:]
++        if let fields = http.allHeaderFields as? [String: String] {
++            for item in HTTPCookie.cookies(withResponseHeaderFields: fields, for: http.url ?? url) {
++                cookies[item.name] = item.value
++            }
++        }
++        var lowerHeaders: [String: Any] = [:]
++        for (key, value) in http.allHeaderFields {
++            if let keyString = key as? String { lowerHeaders[keyString.lowercased()] = value }
++        }
++        return HTTPReply(status: http.statusCode, headers: lowerHeaders, body: data, cookies: cookies)
++    }
++}
+diff --git a/Sources/Coda/Core/MotionCover/QQMotionClientV2.swift b/Sources/Coda/Core/MotionCover/QQMotionClientV2.swift
+new file mode 100644
+index 0000000..34b2ec7
+--- /dev/null
++++ b/Sources/Coda/Core/MotionCover/QQMotionClientV2.swift
+@@ -0,0 +1,400 @@
++import Foundation
++
++struct MotionDownloadCandidate: Sendable {
++    let fileName: String
++    let urls: [URL]
++}
++
++/// QQ Music album/song dynamic-cover lookup.
++/// Fast tier (direct `albumMid` or `qq.mid`): `GetAlbumDetail` -> `dynamicCoverVid`
++/// (native 3:4 portrait cut) -> `GetMvUrls` -> download, with no search/HTML
++/// round-trips when the album already has a portrait dynamic cover.
++/// Fallback tiers: song-page `vs[25]`/`vs[10]`, `headVideoVid`/`headMediaList`,
++/// then Lite search filtered by `RecordingMatcher` (`.playback`) for matching
++/// albums. `GetMvUrls` outer `duration` values are unreliable and never used.
++enum QQMotionClientV2 {
++    static let gateway = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!
++    static let liteUA = "okhttp/3.14.9"
++    static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
++
++    enum LookupOutcome: Sendable {
++        case candidates([MotionDownloadCandidate])
++        case empty
++        case failed
++    }
++
++    private struct CoverVID {
++        let vid: String
++        let artworkOnly: Bool
++    }
++
++    private struct LiteHit {
++        let mid: String
++        let title: String
++        let singers: [String]
++        let albumName: String?
++        let albumMid: String?
++        let interval: Double
++    }
++
++    static func lookup(for query: MotionTrackQuery) async -> LookupOutcome {
++        var songMid = cleaned(query.qqMid)
++        var albumMIDs: [String] = []
++        if let am = cleaned(query.qqAlbumMID) { albumMIDs.append(am) }
++        var anyCallSucceeded = false
++
++        var attemptedVids = Set<String>()
++        var pageCache: [String: (vs: [Any], albumMid: String?)] = [:]
++
++        func page(_ mid: String) async -> (vs: [Any], albumMid: String?)? {
++            if let cached = pageCache[mid] { return cached }
++            guard let fetched = try? await songPageInfo(mid: mid) else { return nil }
++            pageCache[mid] = fetched
++            anyCallSucceeded = true
++            return fetched
++        }
++
++        func untried(_ list: [CoverVID], cap: Int) -> [CoverVID] {
++            var out: [CoverVID] = []
++            for c in list {
++                guard !attemptedVids.contains(c.vid), !out.contains(where: { $0.vid == c.vid }) else { continue }
++                out.append(c)
++                if out.count >= cap { break }
++            }
++            for c in out { attemptedVids.insert(c.vid) }
++            return out
++        }
++
++        func portraitVIDs(_ basics: [[String: Any]]) -> [CoverVID] {
++            basics.compactMap { validVID($0["dynamicCoverVid"]).map { CoverVID(vid: $0, artworkOnly: false) } }
++        }
++
++        func squareVIDs(_ basics: [[String: Any]]) -> [CoverVID] {
++            var list: [CoverVID] = []
++            for basic in basics {
++                if let hv = validVID(basic["headVideoVid"]) { list.append(CoverVID(vid: hv, artworkOnly: true)) }
++                if let media = basic["headMediaList"] as? [[String: Any]] {
++                    for row in media.prefix(4) {
++                        if let v = validVID(row["vid"]) { list.append(CoverVID(vid: v, artworkOnly: true)) }
++                    }
++                }
++            }
++            return list
++        }
++
++        // --- Tier 1: portrait `dynamicCoverVid` from known album MIDs (no search/HTML) ---
++        var basics: [[String: Any]] = []
++        for am in albumMIDs.prefix(2) {
++            if let basic = try? await albumBasicInfo(albumMid: am) {
++                anyCallSucceeded = true
++                basics.append(basic)
++            }
++        }
++        let b1 = untried(portraitVIDs(basics), cap: 4)
++        if !b1.isEmpty {
++            let downloads = await resolveDownloads(b1)
++            if !downloads.isEmpty { return .candidates(downloads) }
++        }
++
++        // --- Tier 2: song-page `vs[25]` portrait, remaining album artwork media, `vs[10]` ---
++        if let mid = songMid, let sp = await page(mid) {
++            if albumMIDs.isEmpty, let pa = cleaned(sp.albumMid) {
++                albumMIDs.append(pa)
++                if let basic = try? await albumBasicInfo(albumMid: pa) {
++                    anyCallSucceeded = true
++                    basics.append(basic)
++                }
++            }
++            var tier2: [CoverVID] = []
++            if sp.vs.count > 25, let v = validVID(sp.vs[25]) { tier2.append(CoverVID(vid: v, artworkOnly: false)) }
++            tier2.append(contentsOf: portraitVIDs(basics))
++            tier2.append(contentsOf: squareVIDs(basics))
++            if sp.vs.count > 10, let v = validVID(sp.vs[10]) { tier2.append(CoverVID(vid: v, artworkOnly: true)) }
++            let b2 = untried(tier2, cap: 8)
++            if !b2.isEmpty {
++                let downloads = await resolveDownloads(b2)
++                if !downloads.isEmpty { return .candidates(downloads) }
++            }
++        } else {
++            let b2 = untried(squareVIDs(basics), cap: 8)
++            if !b2.isEmpty {
++                let downloads = await resolveDownloads(b2)
++                if !downloads.isEmpty { return .candidates(downloads) }
++            }
++        }
++
++        // --- Tier 3: Lite search for strictly matching songs/albums ---
++        let searchKeyword = query.mainArtist.isEmpty ? query.title : "\(query.title) \(query.mainArtist)"
++        if let hits = try? await liteSearch(keyword: searchKeyword) {
++            anyCallSucceeded = true
++            let scored: [(score: Double, hit: LiteHit)] = hits.compactMap { hit in
++                guard let score = RecordingMatcher.score(
++                    title: hit.title, artists: hit.singers,
++                    album: hit.albumName, duration: hit.interval > 0 ? hit.interval : nil,
++                    target: query.target, policy: .playback
++                ) else { return nil }
++                return (score, hit)
++            }.sorted { $0.score > $1.score }
++
++            if songMid == nil, let best = scored.first { songMid = best.hit.mid }
++            var extraAlbums: [String] = []
++            for item in scored {
++                if extraAlbums.count >= 2 { break }
++                if let am = item.hit.albumMid, !albumMIDs.contains(am), !extraAlbums.contains(am) {
++                    extraAlbums.append(am)
++                }
++            }
++
++            var fallbackBasics: [[String: Any]] = []
++            for am in extraAlbums {
++                if let basic = try? await albumBasicInfo(albumMid: am) { fallbackBasics.append(basic) }
++            }
++
++            var fbPortrait = portraitVIDs(fallbackBasics)
++            if let mid = songMid, let sp = await page(mid), sp.vs.count > 25, let v = validVID(sp.vs[25]) {
++                fbPortrait.append(CoverVID(vid: v, artworkOnly: false))
++            }
++            let b3 = untried(fbPortrait, cap: 6)
++            if !b3.isEmpty {
++                let downloads = await resolveDownloads(b3)
++                if !downloads.isEmpty { return .candidates(downloads) }
++            }
++
++            var fbSquare = squareVIDs(fallbackBasics)
++            if let mid = songMid, let sp = await page(mid), sp.vs.count > 10, let v = validVID(sp.vs[10]) {
++                fbSquare.append(CoverVID(vid: v, artworkOnly: true))
++            }
++            let b4 = untried(fbSquare, cap: 8)
++            if !b4.isEmpty {
++                let downloads = await resolveDownloads(b4)
++                if !downloads.isEmpty { return .candidates(downloads) }
++            }
++        }
++
++        return anyCallSucceeded ? .empty : .failed
++    }
++
++    private static func resolveDownloads(_ candidates: [CoverVID]) async -> [MotionDownloadCandidate] {
++        var downloads: [MotionDownloadCandidate] = []
++        for start in stride(from: 0, to: candidates.count, by: 6) {
++            let slice = Array(candidates[start..<min(start + 6, candidates.count)])
++            guard let videoMap = try? await mvVideoMap(vids: slice.map(\.vid)) else { continue }
++            for candidate in slice {
++                guard let detail = videoMap[candidate.vid] as? [String: Any] else { continue }
++                let rawFiles = (detail["mp4"] as? [[String: Any]]) ?? []
++                let files = rawFiles.filter { item in
++                    guard intValue(item["code"]) == 0 else { return false }
++                    return candidate.artworkOnly ? intValue(item["videoType"]) == 8 : true
++                }.sorted { intValue($0["filetype"]) > intValue($1["filetype"]) }
++
++                var urls: [URL] = []
++                for item in files {
++                    for rawURL in candidateURLs(from: item) {
++                        guard let safe = safeTencentMP4URL(rawURL), !urls.contains(safe) else { continue }
++                        urls.append(safe)
++                    }
++                }
++                if !urls.isEmpty {
++                    downloads.append(MotionDownloadCandidate(fileName: "qq_\(candidate.vid).mp4", urls: urls))
++                }
++            }
++        }
++        return downloads
++    }
++
++    // MARK: - Gateway helpers
++
++    private static func liteSearch(keyword: String) async throws -> [LiteHit] {
++        let comm: [String: Any] = [
++            "ct": 11, "cv": "1003006", "v": "1003006", "tmeAppID": "qqmusiclight",
++            "nettype": "NETWORK_WIFI", "udid": "0", "uid": "0",
++        ]
++        let searchID = "\(Int(Date().timeIntervalSince1970 * 1000))" + String(format: "%03d", Int.random(in: 0...999))
++        let param: [String: Any] = [
++            "search_id": searchID, "remoteplace": "search.android.keyboard",
++            "query": keyword, "search_type": 7, "num_per_page": 10, "page_num": 1,
++            "highlight": 0, "nqc_flag": 0, "page_id": 1, "grp": 1,
++        ]
++        let root = try await postGateway(comm: comm, reqKey: "req_0", module: "music.search.SearchCgiService",
++                                         method: "DoSearchForQQMusicLite", param: param,
++                                         cookie: "tmeLoginType=-1", ua: liteUA)
++        guard let block = root["req_0"] as? [String: Any],
++              (block["code"] as? NSNumber)?.intValue == 0,
++              let data = block["data"] as? [String: Any],
++              let body = data["body"] as? [String: Any] else {
++            throw CocoaError(.coderInvalidValue)
++        }
++        let list = body["item_song"] as? [[String: Any]] ?? []
++        return list.compactMap { item in
++            guard let mid = cleaned(item["mid"] as? String) else { return nil }
++            let rawTitle = (item["title"] as? String) ?? (item["name"] as? String) ?? ""
++            let title = rawTitle.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
++            guard !title.isEmpty else { return nil }
++            let singers = (item["singer"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
++            let albumObj = item["album"] as? [String: Any]
++            let albumName = (albumObj?["name"] as? String) ?? (albumObj?["title"] as? String)
++            return LiteHit(mid: mid, title: title, singers: singers, albumName: albumName,
++                           albumMid: cleaned(albumObj?["mid"] as? String),
++                           interval: number(item["interval"]))
++        }
++    }
++
++    private static func songPageInfo(mid: String) async throws -> (vs: [Any], albumMid: String?) {
++        guard let url = URL(string: "https://y.qq.com/n/ryqq/songDetail/\(mid)") else {
++            throw CocoaError(.coderInvalidValue)
++        }
++        var request = URLRequest(url: url)
++        request.cachePolicy = .reloadIgnoringLocalCacheData
++        request.timeoutInterval = 8
++        request.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
++        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
++        let (data, response) = try await ephemeralSession().data(for: request)
++        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
++              let html = String(data: data, encoding: .utf8) else {
++            throw CocoaError(.fileReadCorruptFile)
++        }
++        guard let marker = html.range(of: "window.__INITIAL_DATA__"),
++              let openBrace = html[marker.upperBound...].firstIndex(of: "{"),
++              let jsonSlice = balancedJSONObject(in: html, startingAt: openBrace),
++              let cleanedJSON = replacingUndefined(jsonSlice),
++              let jsonData = cleanedJSON.data(using: .utf8),
++              let state = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any],
++              let list = state["songList"] as? [[String: Any]] else {
++            return ([], nil)
++        }
++        for song in list where (song["mid"] as? String) == mid {
++            let vs = song["vs"] as? [Any] ?? []
++            let albumMid = ((song["album"] as? [String: Any])?["mid"] as? String) ?? (song["album_mid"] as? String)
++            return (vs, albumMid)
++        }
++        return ([], nil)
++    }
++
++    private static func albumBasicInfo(albumMid: String) async throws -> [String: Any]? {
++        let root = try await postGateway(comm: ["ct": 24, "cv": 0], reqKey: "req",
++                                         module: "music.musichallAlbum.AlbumInfoServer",
++                                         method: "GetAlbumDetail", param: ["albumMid": albumMid],
++                                         cookie: nil, ua: desktopUA)
++        guard let block = root["req"] as? [String: Any],
++              (block["code"] as? NSNumber)?.intValue == 0 else { throw CocoaError(.coderInvalidValue) }
++        return (block["data"] as? [String: Any])?["basicInfo"] as? [String: Any]
++    }
++
++    private static func mvVideoMap(vids: [String]) async throws -> [String: Any] {
++        let root = try await postGateway(comm: ["ct": 24, "cv": 0], reqKey: "req",
++                                         module: "music.stream.MvUrlProxy",
++                                         method: "GetMvUrls", param: ["vids": vids],
++                                         cookie: nil, ua: desktopUA)
++        guard let block = root["req"] as? [String: Any],
++              (block["code"] as? NSNumber)?.intValue == 0,
++              let data = block["data"] as? [String: Any] else {
++            throw CocoaError(.coderInvalidValue)
++        }
++        return data
++    }
++
++    private static func postGateway(comm: [String: Any], reqKey: String, module: String, method: String,
++                                    param: [String: Any], cookie: String?, ua: String) async throws -> [String: Any] {
++        let payload: [String: Any] = [
++            "comm": comm,
++            reqKey: ["module": module, "method": method, "param": param],
++        ]
++        let body = try JSONSerialization.data(withJSONObject: payload, options: [])
++        var request = URLRequest(url: gateway)
++        request.httpMethod = "POST"
++        request.cachePolicy = .reloadIgnoringLocalCacheData
++        request.timeoutInterval = 12
++        request.httpBody = body
++        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
++        request.setValue(ua, forHTTPHeaderField: "User-Agent")
++        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
++        if let cookie { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
++        let (data, response) = try await ephemeralSession().data(for: request)
++        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
++              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
++              (json["code"] as? NSNumber)?.intValue == 0, json[reqKey] != nil else {
++            throw CocoaError(.fileReadCorruptFile)
++        }
++        return json
++    }
++
++    private static func ephemeralSession() -> URLSession {
++        let cfg = URLSessionConfiguration.ephemeral
++        cfg.urlCache = nil
++        cfg.httpShouldSetCookies = false
++        cfg.httpCookieAcceptPolicy = .never
++        return URLSession(configuration: cfg)
++    }
++
++    private static func candidateURLs(from item: [String: Any]) -> [String] {
++        var out: [String] = []
++        for key in ["freeflow_url", "url", "comm_url", "validUrl"] {
++            if let s = item[key] as? String { out.append(s) }
++            if let arr = item[key] as? [String] { out.append(contentsOf: arr) }
++        }
++        return out
++    }
++
++    private static func safeTencentMP4URL(_ raw: String) -> URL? {
++        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
++        if text.hasPrefix("http://") { text = "https://" + String(text.dropFirst(7)) }
++        guard let url = URL(string: text), url.scheme?.lowercased() == "https",
++              let host = url.host?.lowercased(),
++              host == "stream.tencentmusic.com" || host.hasSuffix(".stream.tencentmusic.com"),
++              url.pathExtension.lowercased() == "mp4" else { return nil }
++        return url
++    }
++
++    private static func intValue(_ raw: Any?) -> Int {
++        if let n = raw as? NSNumber { return n.intValue }
++        if let s = raw as? String { return Int(s) ?? -1 }
++        return -1
++    }
++
++    private static func number(_ raw: Any?) -> Double {
++        if let n = raw as? NSNumber { return n.doubleValue }
++        if let s = raw as? String { return Double(s) ?? 0 }
++        return 0
++    }
++
++    private static func validVID(_ raw: Any?) -> String? {
++        guard let s = raw as? String, !s.isEmpty, s.count <= 64 else { return nil }
++        let allowed = CharacterSet.alphanumerics
++        guard s.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
++        return s
++    }
++
++    private static func cleaned(_ value: String?) -> String? {
++        guard let s = value?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
++        return s
++    }
++
++    private static func balancedJSONObject(in text: String, startingAt start: String.Index) -> String? {
++        var depth = 0, inString = false, escaped = false
++        var index = start
++        while index < text.endIndex {
++            let ch = text[index]
++            if inString {
++                if escaped { escaped = false }
++                else if ch == "\\" { escaped = true }
++                else if ch == "\"" { inString = false }
++            } else {
++                if ch == "\"" { inString = true }
++                else if ch == "{" { depth += 1 }
++                else if ch == "}" {
++                    depth -= 1
++                    if depth == 0 { return String(text[start...index]) }
++                }
++            }
++            index = text.index(after: index)
++        }
++        return nil
++    }
++
++    private static func replacingUndefined(_ json: String) -> String? {
++        let pattern = #":\s*undefined(?=\s*[,}])"#
++        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
++        let range = NSRange(location: 0, length: (json as NSString).length)
++        return regex.stringByReplacingMatches(in: json, options: [], range: range, withTemplate: ": null")
++    }
++}
+diff --git a/Sources/Coda/Core/Storage/SettingsManager.swift b/Sources/Coda/Core/Storage/SettingsManager.swift
+index 64f67cc..549ec3e 100644
+--- a/Sources/Coda/Core/Storage/SettingsManager.swift
++++ b/Sources/Coda/Core/Storage/SettingsManager.swift
+@@ -237,6 +237,10 @@ final class SettingsManager: ObservableObject {
+         ]
+         #if os(iOS)
+         static let motionCover = "settings.motionCover"
++        static let motionCoverV2AppleMusic = "settings.motionCoverV2.appleMusic"
++        static let motionCoverV2Netease = "settings.motionCoverV2.netease"
++        static let motionCoverV2QQ = "settings.motionCoverV2.qq"
++        static let motionCoverV2Migrated = "settings.motionCoverV2.migrated"
+         static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
+         static let mixWithOtherApps = "settings.mixWithOtherApps"
+         static let shakeToRotate = "settings.shakeToRotate"
+@@ -466,6 +470,18 @@ final class SettingsManager: ObservableObject {
+         didSet { RunLog.setting("动态封面", oldValue, motionCoverEnabled); UserDefaults.standard.set(motionCoverEnabled, forKey: Keys.motionCover) }
+     }
+ 
++    @Published var motionCoverAppleMusicEnabled: Bool {
++        didSet { RunLog.setting("动态封面-Apple Music", oldValue, motionCoverAppleMusicEnabled); UserDefaults.standard.set(motionCoverAppleMusicEnabled, forKey: Keys.motionCoverV2AppleMusic) }
++    }
++
++    @Published var motionCoverNeteaseEnabled: Bool {
++        didSet { RunLog.setting("动态封面-网易云", oldValue, motionCoverNeteaseEnabled); UserDefaults.standard.set(motionCoverNeteaseEnabled, forKey: Keys.motionCoverV2Netease) }
++    }
++
++    @Published var motionCoverQQEnabled: Bool {
++        didSet { RunLog.setting("动态封面-QQ音乐", oldValue, motionCoverQQEnabled); UserDefaults.standard.set(motionCoverQQEnabled, forKey: Keys.motionCoverV2QQ) }
++    }
++
+     /// Shake the device to flip between portrait and landscape, even with
+     /// the system orientation lock on.
+     @Published var shakeToRotate: Bool {
+@@ -550,7 +566,19 @@ final class SettingsManager: ObservableObject {
+         #if os(iOS)
+         keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)
+         mixWithOtherApps = defaults.bool(forKey: Keys.mixWithOtherApps)
+-        motionCoverEnabled = defaults.bool(forKey: Keys.motionCover)
++        // V2: full-page motion background is the default experience. One-time
++        // migration clears any `false` persisted by upstream's default or V1;
++        // after that, the user's manual toggle is respected.
++        if defaults.bool(forKey: Keys.motionCoverV2Migrated) {
++            motionCoverEnabled = defaults.bool(forKey: Keys.motionCover)
++        } else {
++            motionCoverEnabled = true
++            defaults.set(true, forKey: Keys.motionCover)
++            defaults.set(true, forKey: Keys.motionCoverV2Migrated)
++        }
++        motionCoverAppleMusicEnabled = defaults.object(forKey: Keys.motionCoverV2AppleMusic) as? Bool ?? true
++        motionCoverNeteaseEnabled = defaults.object(forKey: Keys.motionCoverV2Netease) as? Bool ?? true
++        motionCoverQQEnabled = defaults.object(forKey: Keys.motionCoverV2QQ) as? Bool ?? true
+         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
+         #endif
+         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
+diff --git a/Sources/Coda/Features/Pages/SettingsView.swift b/Sources/Coda/Features/Pages/SettingsView.swift
+index 2255773..5065884 100644
+--- a/Sources/Coda/Features/Pages/SettingsView.swift
++++ b/Sources/Coda/Features/Pages/SettingsView.swift
+@@ -220,11 +220,16 @@ private struct GeneralSettingsPage: View {
+             }
+             if UIDevice.current.userInterfaceIdiom == .phone {
+                 Section {
+-                    toggle("动态封面", detail: "用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页大封面中全屏显示", isOn: $settings.motionCoverEnabled)
++                    toggle("动态封面", detail: "在竖屏播放页以整页动态背景播放，支持 Apple Music、网易云音乐与 QQ音乐来源", isOn: $settings.motionCoverEnabled)
++                    if settings.motionCoverEnabled {
++                        toggle("Apple Music 动效", detail: "官方 3:4 竖版动态封面", isOn: $settings.motionCoverAppleMusicEnabled)
++                        toggle("网易云动效", detail: "严格匹配歌手本人的歌曲动效，不用翻唱版顶替", isOn: $settings.motionCoverNeteaseEnabled)
++                        toggle("QQ音乐动效", detail: "优先专辑原生 3:4 竖版动态封面", isOn: $settings.motionCoverQQEnabled)
++                    }
+                 } header: {
+                     Text("实验性功能")
+                 } footer: {
+-                    Text("每张专辑的视频约 10 MB，仅下载一次，低数据模式下不下载。匹配不到时显示静态封面。")
++                    Text("多来源并发补位，视频下载后本地缓存复用；匹配不到动效或进入歌词页时显示原版流体背景与封面。")
+                 }
+             }
+         }
+diff --git a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift b/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
+index d8da241..4d843d4 100644
+--- a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
++++ b/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
+@@ -40,15 +40,11 @@ final class MotionCoverModel: ObservableObject {
+     @Published private(set) var cover: MotionCover?
+     @Published private var isReady = false
+     private var album: AlbumRef?
+-    private let store: MotionCoverStore
+-
+-    init() { store = .shared }
+-
+     /// Runs inside the view's task; a track change cancels the wait, not the
+-    /// lookup itself.
++    /// lookup itself. V2 resolves from Apple Music, NetEase and QQ (cached first).
+     func load(_ track: Track?) async {
+         guard let track else { album = nil; return show(nil) }
+-        let saved = store.cached(for: track)
++        let saved = await MotionBackgroundResolverV2.cached(for: track)
+         album = track.album
+         // The next song of the album keeps the video running.
+         if let saved, saved == cover?.url { return objectWillChange.send() }
+@@ -57,7 +53,7 @@ final class MotionCoverModel: ObservableObject {
+             // Skipping through songs should not search for each of them.
+             do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+         }
+-        guard let url = await store.video(for: track), !Task.isCancelled else { return }
++        guard let url = await MotionBackgroundResolverV2.video(for: track), !Task.isCancelled else { return }
+         let loaded = await MotionCover.load(url)
+         guard !Task.isCancelled else { return }
+         show(loaded)
+diff --git a/Sources/Coda/Features/Player/NowPlayingView.swift b/Sources/Coda/Features/Player/NowPlayingView.swift
+index d43c2aa..790b86e 100644
+--- a/Sources/Coda/Features/Player/NowPlayingView.swift
++++ b/Sources/Coda/Features/Player/NowPlayingView.swift
+@@ -138,7 +138,8 @@ struct NowPlayingView: View {
+             await player.loadCurrentLyricsIfNeeded()
+         }
+         .task(id: MotionCoverRequest(trackID: player.currentTrack?.id, enabled: motionCoverEnabled,
+-                                     presented: player.showNowPlaying)) {
++                                     presented: player.showNowPlaying,
++                                     sourceFlags: (settings.motionCoverAppleMusicEnabled ? 1 : 0) | (settings.motionCoverNeteaseEnabled ? 2 : 0) | (settings.motionCoverQQEnabled ? 4 : 0))) {
+             // Browsing never triggers a lookup, and the cover stays in place
+             // while the closing page animates away.
+             guard player.showNowPlaying else { return }
+@@ -238,6 +239,7 @@ struct NowPlayingView: View {
+         let trackID: Int?
+         let enabled: Bool
+         let presented: Bool
++        let sourceFlags: Int
+     }
+ 
+     private var motionCoverEnabled: Bool {
+diff --git a/ThirdPartyNotices/MotionCoverV2.md b/ThirdPartyNotices/MotionCoverV2.md
+new file mode 100644
+index 0000000..83fe99e
+--- /dev/null
++++ b/ThirdPartyNotices/MotionCoverV2.md
+@@ -0,0 +1,37 @@
++# Motion cover V2 protocol references
++
++`Sources/Coda/Core/MotionCover/NcmMotionClientV2.swift` implements NetEase's
++XEAPI anonymous guest registration (`/api/register/anonimous`), `bsr/sk/get`
++key exchange and EAPI `/api/songplay/dynamic-cover` lookup in Swift, following
++the wire protocol and client-parameter conventions documented and implemented
++by NeteaseCloudMusicApiEnhanced/api-enhanced:
++
++https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced
++
++Specifically `module/register_anonimous.js` (including URL-safe base64
++replacement for the inner device-id digest) and `module/register_xeapikey.js`.
++Coda writes its own pure-Swift implementation (`CryptoKit` + `CommonCrypto`)
++with strict recording matching (`RecordingMatcher`, `.playback`) and local
++file caching; it does not embed JavaScript or NetEase SDK binaries.
++
++The MIT License (MIT)
++
++Copyright (c) 2013-2022 Binaryify
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in
++all copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++THE SOFTWARE.
