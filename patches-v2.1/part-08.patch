@@ -1,0 +1,86 @@
+diff --git a/Sources/Coda/Features/Player/KaraokeGlyphRenderer.swift b/Sources/Coda/Features/Player/KaraokeGlyphRenderer.swift
+index c53678e..9367cfb 100644
+--- a/Sources/Coda/Features/Player/KaraokeGlyphRenderer.swift
++++ b/Sources/Coda/Features/Player/KaraokeGlyphRenderer.swift
+@@ -100,6 +100,13 @@ struct KaraokeGlyphRenderer {
+         ranges = []
+         var location = 0
+         for segment in segments {
++            // Standalone newlines occupy utf16 space in `string` (so `ranges`
++            // and `CTLineGetStringRange` share one coordinate system) but are
++            // not drawn as glyph tiles themselves.
++            if segment.ruby == nil, segment.text == "\n" {
++                location += (segment.text as NSString).length
++                continue
++            }
+             // Keep a ruby annotation and its base together to avoid tearing readings.
+             let pieces = segment.ruby == nil ? segment.text.map(String.init) : [segment.text]
+             for piece in pieces {
+@@ -224,26 +231,46 @@ struct KaraokeGlyphRenderer {
+         let lines = CTFrameGetLines(frame) as! [CTLine]
+         var origins = [CGPoint](repeating: .zero, count: lines.count)
+         CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), &origins)
+-        var characterRanges: [NSRange] = []
+-        var offset = 0
++        // For every utf16 slot of `string`, record which non-newline character
++        // index it belongs to (`timing` is indexed by newline-free characters).
++        // Newline slots map to nil so they never light a neighbouring glyph.
++        var timingIndexAtUTF16: [Int?] = []
++        var nonNewlineIndex = 0
+         for character in string.string {
+             let length = String(character).utf16.count
+-            characterRanges.append(NSRange(location: offset, length: length))
+-            offset += length
++            if character == "\n" || character == "\r" {
++                timingIndexAtUTF16.append(contentsOf: repeatElement(nil, count: length))
++            } else {
++                timingIndexAtUTF16.append(contentsOf: repeatElement(nonNewlineIndex, count: length))
++                nonNewlineIndex += 1
++            }
+         }
++        let nsString = string.string as NSString
+         var result: [Tile] = []
+         var top = height
+         for (index, line) in lines.enumerated() {
+             let origin = origins[index]
+             var descent: CGFloat = 0
+             CTLineGetTypographicBounds(line, nil, &descent, nil)
+-            let bottom = index == lines.count - 1 ? 0 : max(0, origin.y - descent - 1)
++            // Split adjacent tiles halfway across the line gap so leading never
++            // makes tiles overlap and descenders never get clipped.
++            let bottom: CGFloat
++            if index == lines.count - 1 {
++                bottom = 0
++            } else {
++                var nextAscent: CGFloat = 0
++                CTLineGetTypographicBounds(lines[index + 1], &nextAscent, nil, nil)
++                let midGap = ((origin.y - descent) + (origins[index + 1].y + nextAscent)) / 2
++                bottom = max(0, min(height, midGap))
++            }
+             let lineRange = CTLineGetStringRange(line)
+             let nsLine = NSRange(location: lineRange.location, length: lineRange.length)
+             for range in ranges {
+                 let intersection = NSIntersectionRange(range, nsLine)
+                 guard intersection.length > 0,
+-                      !(string.string as NSString).substring(with: intersection).allSatisfy(\.isWhitespace) else { continue }
++                      intersection.location >= 0,
++                      NSMaxRange(intersection) <= timingIndexAtUTF16.count,
++                      !(nsString.substring(with: intersection)).allSatisfy(\.isWhitespace) else { continue }
+                 let first = CTLineGetOffsetForStringIndex(line, intersection.location, nil) + origin.x
+                 let last = CTLineGetOffsetForStringIndex(line, NSMaxRange(intersection), nil) + origin.x
+                 let left = max(0, floor(min(first, last) * scale))
+@@ -251,8 +278,12 @@ struct KaraokeGlyphRenderer {
+                 let crop = CGRect(x: left, y: floor((height - top) * scale),
+                                   width: right - left, height: ceil((top - bottom) * scale))
+                 guard crop.width > 0, crop.height > 0, let piece = image.cropping(to: crop) else { continue }
+-                let indices = characterRanges.indices.filter {
+-                    NSIntersectionRange(characterRanges[$0], intersection).length > 0
++                var seen = Set<Int>()
++                var indices: [Int] = []
++                for pos in intersection.location..<NSMaxRange(intersection) {
++                    if let tIdx = timingIndexAtUTF16[pos], seen.insert(tIdx).inserted {
++                        indices.append(tIdx)
++                    }
+                 }
+                 let times = indices.compactMap { $0 < timing.count ? timing[$0] : nil }
+                 result.append(Tile(image: piece,
