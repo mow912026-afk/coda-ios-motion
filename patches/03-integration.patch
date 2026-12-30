@@ -1,0 +1,366 @@
+diff --git a/Sources/Coda/Core/Storage/SettingsManager.swift b/Sources/Coda/Core/Storage/SettingsManager.swift
+index 64f67cc94cf3fd26006b8b22325ec559918f2f7d..fec55cf42f410bcb323b57a1e2c553c5ea889255 100644
+--- a/Sources/Coda/Core/Storage/SettingsManager.swift
++++ b/Sources/Coda/Core/Storage/SettingsManager.swift
+@@ -237,6 +237,10 @@ final class SettingsManager: ObservableObject {
+         ]
+         #if os(iOS)
+         static let motionCover = "settings.motionCover"
++        static let motionCoverAppleMusic = "settings.motionCover.appleMusic"
++        static let motionCoverNetease = "settings.motionCover.netease"
++        static let motionCoverQQ = "settings.motionCover.qq"
++        static let coverDissolveVisual = "settings.coverDissolveVisual.enabled"
+         static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
+         static let mixWithOtherApps = "settings.mixWithOtherApps"
+         static let shakeToRotate = "settings.shakeToRotate"
+@@ -471,6 +475,23 @@ final class SettingsManager: ObservableObject {
+     @Published var shakeToRotate: Bool {
+         didSet { RunLog.setting("摇一摇切换横竖屏", oldValue, shakeToRotate); UserDefaults.standard.set(shakeToRotate, forKey: Keys.shakeToRotate) }
+     }
++
++    /// V1 visual dissolve (方案 A): ~3s layer-stack cover dissolve on ordinary switches.
++    @Published var coverDissolveVisualEnabled: Bool {
++        didSet { RunLog.setting("切歌叠影显影", oldValue, coverDissolveVisualEnabled); UserDefaults.standard.set(coverDissolveVisualEnabled, forKey: Keys.coverDissolveVisual) }
++    }
++
++    @Published var motionCoverAppleMusicEnabled: Bool {
++        didSet { RunLog.setting("动态封面-Apple Music", oldValue, motionCoverAppleMusicEnabled); UserDefaults.standard.set(motionCoverAppleMusicEnabled, forKey: Keys.motionCoverAppleMusic) }
++    }
++
++    @Published var motionCoverNeteaseEnabled: Bool {
++        didSet { RunLog.setting("动态封面-网易云", oldValue, motionCoverNeteaseEnabled); UserDefaults.standard.set(motionCoverNeteaseEnabled, forKey: Keys.motionCoverNetease) }
++    }
++
++    @Published var motionCoverQQEnabled: Bool {
++        didSet { RunLog.setting("动态封面-QQ音乐", oldValue, motionCoverQQEnabled); UserDefaults.standard.set(motionCoverQQEnabled, forKey: Keys.motionCoverQQ) }
++    }
+     #endif
+ 
+     /// Lock the desktop-lyrics capsule to the horizontal centre of the screen
+@@ -550,8 +571,12 @@ final class SettingsManager: ObservableObject {
+         #if os(iOS)
+         keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)
+         mixWithOtherApps = defaults.bool(forKey: Keys.mixWithOtherApps)
+-        motionCoverEnabled = defaults.bool(forKey: Keys.motionCover)
++        motionCoverEnabled = defaults.object(forKey: Keys.motionCover) as? Bool ?? true
+         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
++        coverDissolveVisualEnabled = defaults.object(forKey: Keys.coverDissolveVisual) as? Bool ?? true
++        motionCoverAppleMusicEnabled = defaults.object(forKey: Keys.motionCoverAppleMusic) as? Bool ?? true
++        motionCoverNeteaseEnabled = defaults.object(forKey: Keys.motionCoverNetease) as? Bool ?? true
++        motionCoverQQEnabled = defaults.object(forKey: Keys.motionCoverQQ) as? Bool ?? true
+         #endif
+         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
+         wideCoverFlowEnabled = defaults.object(forKey: Keys.wideCoverFlowEnabled) as? Bool ?? true
+diff --git a/Sources/Coda/Features/Pages/SettingsView.swift b/Sources/Coda/Features/Pages/SettingsView.swift
+index 225577334f9c9cf43e0754e06b01e1bc8bc49f5c..5b7caa8d35f595d57c48b5a58d8291ee6acea3cd 100644
+--- a/Sources/Coda/Features/Pages/SettingsView.swift
++++ b/Sources/Coda/Features/Pages/SettingsView.swift
+@@ -218,14 +218,18 @@ private struct GeneralSettingsPage: View {
+                     toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
+                 }
+             }
+-            if UIDevice.current.userInterfaceIdiom == .phone {
+-                Section {
+-                    toggle("动态封面", detail: "用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页大封面中全屏显示", isOn: $settings.motionCoverEnabled)
+-                } header: {
+-                    Text("实验性功能")
+-                } footer: {
+-                    Text("每张专辑的视频约 10 MB，仅下载一次，低数据模式下不下载。匹配不到时显示静态封面。")
++            Section {
++                toggle("切歌叠影显影", detail: "切歌时旧封面留在原处，新封面约 3 秒平滑叠上来，背景颜色与律动同步过渡", isOn: $settings.coverDissolveVisualEnabled)
++                toggle("动态封面视频", detail: "在封面方框内静音循环播放动态封面，按下面三个来源依次查找", isOn: $settings.motionCoverEnabled)
++                if settings.motionCoverEnabled {
++                    toggle("Apple Music 来源", detail: "第一优先级，查找苹果官方动态封面", isOn: $settings.motionCoverAppleMusicEnabled)
++                    toggle("网易云音乐兜底", detail: "Apple Music 没有时查网易云音乐动态封面", isOn: $settings.motionCoverNeteaseEnabled)
++                    toggle("QQ 音乐兜底", detail: "前两个都没有时查 QQ 音乐动态封面", isOn: $settings.motionCoverQQEnabled)
+                 }
++            } header: {
++                Text("动态封面与显影")
++            } footer: {
++                Text("按 Apple Music → 网易云 → QQ 顺序查找，命中一个即停止。视频静音播放，不影响歌曲声音，也不会开启混音。每张视频下载一次后走缓存，匹配不到时显示高清静态封面。")
+             }
+         }
+         .settingsPageTitle("通用")
+diff --git a/Sources/Coda/Features/Player/NowPlayingFluidBackground.swift b/Sources/Coda/Features/Player/NowPlayingFluidBackground.swift
+index bdab7d7b4e557b107886acc2585787ecd52aa4ea..c631ae3e73635f7853930dafdbd2dbf978526004 100644
+--- a/Sources/Coda/Features/Player/NowPlayingFluidBackground.swift
++++ b/Sources/Coda/Features/Player/NowPlayingFluidBackground.swift
+@@ -575,6 +575,11 @@ final class FluidBackgroundNativeView: PlatformView {
+         }
+     }
+     private var lastTime: CFTimeInterval?
++    // Slow moving means (tau ~3s) used to narrow rhythm toward the mean rather
++    // than scaling absolute values down (which would dim the whole screen).
++    private var rhythmPulseMean: Double = 0
++    private var rhythmMelodyPulseMean: Double = 0
++    private var rhythmLowBandMeans: [Double] = [0, 0]
+     private var running = false
+     private var needsFrame = false
+     private var reducedMotion = false
+@@ -585,6 +590,7 @@ final class FluidBackgroundNativeView: PlatformView {
+     private var current: MTLTexture?
+     private var previous: MTLTexture?
+     private var transitionStart: CFTimeInterval?
++    private var activeTransitionDuration: Double = AutoMixVisualTiming.defaultBackdropDuration
+     private var dark: Float = 0
+     private var targetDark: Float = 0
+     private var increasedContrast = false
+@@ -694,6 +700,10 @@ final class FluidBackgroundNativeView: PlatformView {
+             self.previous = self.reducedMotion ? nil : self.current
+             self.current = texture
+             self.transitionStart = self.previous == nil ? nil : CACurrentMediaTime()
++            self.activeTransitionDuration = max(
++                0.05,
++                AutoMixVisualBridge.shared.backdropTransitionDurationSnapshot
++            )
+             self.updateLink()
+             self.drawFrame()
+         }
+@@ -780,6 +790,12 @@ final class FluidBackgroundNativeView: PlatformView {
+         // Paused: the spots settle down instead of snapping off, and the flow holds still.
+         motion.advance(delta: delta, levels: bandScratch, bassOnset: live ? Double(onsets.bass) : 0,
+                        melodyOnset: live ? Double(onsets.melody) : 0, flowing: running)
++        let meanAlpha = 1.0 - exp(-delta / 3.0)
++        rhythmPulseMean += (motion.pulse - rhythmPulseMean) * meanAlpha
++        rhythmMelodyPulseMean += (motion.melodyPulse - rhythmMelodyPulseMean) * meanAlpha
++        for i in 0..<2 {
++            rhythmLowBandMeans[i] += (motion.bands[i] - rhythmLowBandMeans[i]) * meanAlpha
++        }
+         drawFrame()
+         updateLink()
+     }
+@@ -790,12 +806,29 @@ final class FluidBackgroundNativeView: PlatformView {
+         #endif
+         guard window != nil, let renderer, let surface, let current,
+               bounds.width > 0, bounds.height > 0 else { return }
+-        let blend = transitionStart.map { min(1, max(0, (CACurrentMediaTime() - $0) / 0.6)) } ?? 1
++        let blend = transitionStart.map { min(1, max(0, (CACurrentMediaTime() - $0) / activeTransitionDuration)) } ?? 1
++        var pulseValue = motion.pulse
++        var melodyPulseValue = motion.melodyPulse
++        var bandsValue = motion.bands
++        // Rhythm narrowing (AutoMix handoff only): compress drum impulses and
++        // low-band swell toward their 3s averages. Flow speed & phase (`time`)
++        // are untouched; manual track switches never narrow.
++        let rhythm = AutoMixVisualRhythm.scales(now: CACurrentMediaTime(),
++                                               window: AutoMixVisualBridge.shared.rhythmWindow)
++        if rhythm.pulse < 0.999 {
++            pulseValue = max(0, rhythmPulseMean + rhythm.pulse * (motion.pulse - rhythmPulseMean))
++            melodyPulseValue = max(0, rhythmMelodyPulseMean + rhythm.pulse * (motion.melodyPulse - rhythmMelodyPulseMean))
++        }
++        if rhythm.breath < 0.999 {
++            for i in 0..<2 {
++                bandsValue[i] = max(0, rhythmLowBandMeans[i] + rhythm.breath * (motion.bands[i] - rhythmLowBandMeans[i]))
++            }
++        }
+         let uniforms = ArtworkFlowRenderer.Uniforms(size: SIMD2(Float(bounds.width), Float(bounds.height)),
+             time: Float(motion.time), darkness: dark, blend: Float(blend * blend * (3 - 2 * blend)),
+             contrast: increasedContrast ? 1 : 0, energy: Float(motion.energy),
+-            bands: motion.bands.map(Float.init), pulse: Float(motion.pulse),
+-            melodyPulse: Float(motion.melodyPulse), melody: Float(motion.melody), detail: Float(motion.detail))
++            bands: bandsValue.map(Float.init), pulse: Float(pulseValue),
++            melodyPulse: Float(melodyPulseValue), melody: Float(motion.melody), detail: Float(motion.detail))
+         let previous = previous
+         // CAMetalLayer must be visible before nextDrawable, but no Metal wait
+         // or command encoding is allowed to hold up the entrance/exit animation.
+diff --git a/Sources/Coda/Features/Player/NowPlayingPortraitArtwork.swift b/Sources/Coda/Features/Player/NowPlayingPortraitArtwork.swift
+index c9e25c6983f06f2f9aa935f7c86287a32d95cfd6..2813e7fc11382dd9a27b03cc05c68c71c9b30514 100644
+--- a/Sources/Coda/Features/Player/NowPlayingPortraitArtwork.swift
++++ b/Sources/Coda/Features/Player/NowPlayingPortraitArtwork.swift
+@@ -84,3 +84,61 @@ struct PortraitLyricsEntranceID: Equatable {
+     let prepared: Bool
+ }
+ #endif
++#if os(iOS)
++/// V1 portrait counterpart to `NowPlayingPortraitArtwork`: identical travel
++/// frame, bounce and shadow, with v3.4's persistent CoreAnimation layer-stack
++/// host as the artwork content (方案 A: dissolve inside the square cover).
++struct NowPlayingPortraitDissolveArtwork: View {
++    @Environment(\.accessibilityReduceMotion) private var reduceMotion
++
++    let isArtworkPage: Bool
++    let isPlaying: Bool
++    let dissolvePlaying: Bool
++
++    @State private var bounceScale: CGFloat = 1
++
++    var body: some View {
++        Rectangle().fill(.white.opacity(0.06))
++            .overlay {
++                CoverDissolveRepresentable(playing: dissolvePlaying)
++                    .frame(maxWidth: .infinity, maxHeight: .infinity)
++            }
++            .frame(maxWidth: .infinity, maxHeight: .infinity)
++            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
++            .scaleEffect(bounceScale)
++            .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
++            .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)
++            .task(id: shouldBounce) { await animateBounce() }
++            .onChange(of: reduceMotion) { reduced in
++                if reduced { resetBounce() }
++            }
++    }
++
++    private var shouldBounce: Bool { isArtworkPage && isPlaying && !reduceMotion }
++    private var shadowOpacity: Double { isArtworkPage ? (isPlaying ? 0.34 : 0.18) : 0 }
++    private var shadowRadius: CGFloat { isArtworkPage ? (isPlaying ? 26 : 14) : 0 }
++    private var shadowOffset: CGFloat { isArtworkPage ? (isPlaying ? 15 : 8) : 0 }
++
++    private func resetBounce() {
++        var transaction = Transaction(animation: nil)
++        transaction.disablesAnimations = true
++        withTransaction(transaction) { bounceScale = 1 }
++    }
++
++    private func animateBounce() async {
++        resetBounce()
++        guard shouldBounce else { return }
++        await Task.yield()
++        guard !Task.isCancelled else { return }
++        withAnimation(.easeOut(duration: 0.17)) { bounceScale = 1.055 }
++        do { try await Task.sleep(for: .milliseconds(170)) }
++        catch { return }
++        guard !Task.isCancelled else { return }
++        if #available(iOS 17, *) {
++            withAnimation(.spring(duration: 0.42, bounce: 0.24)) { bounceScale = 1 }
++        } else {
++            withAnimation(.spring(response: 0.42, dampingFraction: 0.76)) { bounceScale = 1 }
++        }
++    }
++}
++#endif
+diff --git a/Sources/Coda/Features/Player/NowPlayingView.swift b/Sources/Coda/Features/Player/NowPlayingView.swift
+index d43c2aad94f67754b9ddee439698828fd2b4f633..c46d618e7bbe768a3f162377e74e833c070fc4ac 100644
+--- a/Sources/Coda/Features/Player/NowPlayingView.swift
++++ b/Sources/Coda/Features/Player/NowPlayingView.swift
+@@ -133,6 +133,10 @@ struct NowPlayingView: View {
+         #if os(iOS)
+         .task(id: currentArtworkURL) {
+             await loadArtwork()
++            configureVisualBridge()
++            if let track = player.currentTrack {
++                AutoMixVisualBridge.shared.syncStillFromStore(artworkImage, for: track)
++            }
+         }
+         .task(id: player.currentTrack?.id) {
+             await player.loadCurrentLyricsIfNeeded()
+@@ -144,6 +148,19 @@ struct NowPlayingView: View {
+             guard player.showNowPlaying else { return }
+             await motionCover.load(motionCoverEnabled ? player.currentTrack : nil)
+         }
++        .task(id: visualBridgeConfigKey) {
++            configureVisualBridge()
++        }
++        .task(id: player.upcomingTracks.first?.id) {
++            guard player.showNowPlaying else { return }
++            AutoMixVisualBridge.shared.preloadUpcoming(player.upcomingTracks.first)
++        }
++        .onChange(of: player.showNowPlaying) { shown in
++            if shown {
++                configureVisualBridge()
++                AutoMixVisualBridge.shared.preloadUpcoming(player.upcomingTracks.first)
++            }
++        }
+         #endif
+         .onChange(of: player.currentTrack?.id) { _ in
+             if playlistTrack != nil { playlistTrack = player.currentTrack }
+@@ -240,14 +257,52 @@ struct NowPlayingView: View {
+         let presented: Bool
+     }
+ 
+-    private var motionCoverEnabled: Bool {
+-        UIDevice.current.userInterfaceIdiom == .phone && settings.motionCoverEnabled && !reducePlayerMotion
+-    }
+-
+-    /// The artwork page is filled by the motion cover. Until its first frame
+-    /// is ready the still cover stays.
+-    private func showsMotionCover(size: CGSize) -> Bool {
+-        motionCover.isReady(for: player.currentTrack) && portraitShowsArtwork && usesPortraitLayout(size: size)
++    /// V1 (方案 A): upstream full-screen video cover is kept off. Three-source
++    /// motion covers and the 3s dissolve render inside the artwork square via
++    /// `CoverDissolveRepresentable`, leaving the fluid background & lyrics intact.
++    private var motionCoverEnabled: Bool { false }
++
++    private func showsMotionCover(size: CGSize) -> Bool { false }
++
++    private var visualBridgeConfigKey: String {
++        [
++            settings.coverDissolveVisualEnabled,
++            settings.motionCoverEnabled,
++            settings.motionCoverAppleMusicEnabled,
++            settings.motionCoverNeteaseEnabled,
++            settings.motionCoverQQEnabled
++        ].map(String.init).joined(separator: "-") + "-\(reducePlayerMotion)"
++    }
++
++    @MainActor
++    private func configureVisualBridge() {
++        let bridge = AutoMixVisualBridge.shared
++        if let image = artworkImage, let track = player.currentTrack {
++            bridge.seedInitialStill(image, for: track)
++        }
++        bridge.configure(
++            player: player,
++            enabled: settings.coverDissolveVisualEnabled,
++            reduceMotion: reducePlayerMotion,
++            motionEnabled: {
++                let c = SettingsManager.shared
++                return c.motionCoverEnabled && (c.motionCoverAppleMusicEnabled || c.motionCoverNeteaseEnabled || c.motionCoverQQEnabled)
++            },
++            motionResolver: { track in
++                let c = SettingsManager.shared
++                return await DesktopMotionResolver.resolve(
++                    track: track,
++                    sources: DesktopMotionSources(
++                        appleMusic: c.motionCoverAppleMusicEnabled,
++                        netease: c.motionCoverNeteaseEnabled,
++                        qq: c.motionCoverQQEnabled
++                    )
++                )
++            }
++        )
++        if player.showNowPlaying {
++            bridge.preloadUpcoming(player.upcomingTracks.first)
++        }
+     }
+ 
+     private var currentArtworkURL: URL? {
+@@ -640,17 +695,16 @@ struct NowPlayingView: View {
+             let frame = expanded ? portraitArtworkPageFrame : CGRect(x: headerLeading, y: 0, width: 72, height: 72)
+             let pausedInset = expanded && !player.isPlaying ? frame.width * (1 - 0.74) / 2 : 0
+             let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
+-            let motionReady = motionCover.isReady(for: player.currentTrack)
+-            NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying)
++            NowPlayingPortraitDissolveArtwork(
++                isArtworkPage: expanded,
++                isPlaying: player.isPlaying,
++                dissolvePlaying: player.isPlaying && player.showNowPlaying
++            )
+                 .frame(width: displayedFrame.width, height: displayedFrame.height)
+                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
+                 .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
+                 .animation(reducePlayerMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),
+                            value: player.isPlaying)
+-                // The motion cover takes over the page; the still cover comes
+-                // back as it travels to the lyrics header.
+-                .opacity(expanded && motionReady ? 0 : 1)
+-                .animation(.easeInOut(duration: 0.35), value: expanded && motionReady)
+                 .allowsHitTesting(false)
+                 .accessibilityHidden(true)
+         }
+@@ -1319,12 +1373,16 @@ struct NowPlayingView: View {
+                         .font(.system(size: 48, weight: .light))
+                         .foregroundStyle(.white.opacity(0.3))
+                 )
++            #if os(iOS)
++            CoverDissolveRepresentable(playing: player.isPlaying && player.showNowPlaying)
++            #else
+             if let artworkImage {
+                 Image(platformImage: artworkImage)
+                     .resizable()
+                     .aspectRatio(contentMode: .fill)
+                     .transition(.opacity)
+             }
++            #endif
+         }
+         .modifier(PlayerArtworkFrame(size: size, style: .detail, cornerRadius: cornerRadius))
+         .shadow(color: .black.opacity(0.45), radius: 36, y: 18)
