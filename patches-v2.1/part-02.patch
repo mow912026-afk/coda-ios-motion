@@ -1,0 +1,235 @@
+diff --git a/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift b/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
+index c649eb4..fb05080 100644
+--- a/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
++++ b/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
+@@ -142,8 +142,11 @@ enum AlternativeLyricsAPI {
+             }
+             let activeProviders = await MainActor.run { LyricsSource.activeProviders }
+             let checks = LyricsSourceChecks()
+-            let selection = try await automatic(track: track, providers: activeProviders,
+-                                                onUpdate: onUpdate, onChecked: { checked, hasLyrics in
++            // Pure tier ladder: returns ONE chosen source and never swaps
++            // mid-resolution (onUpdate intentionally unused in automatic mode).
++            _ = onUpdate
++            let selection = try await tieredAutomatic(track: track, providers: activeProviders,
++                                                      onChecked: { checked, hasLyrics in
+                 await checks.record(checked, hasLyrics)
+                 await onChecked?(checked, hasLyrics)
+             }) { source in
+@@ -212,6 +215,203 @@ enum AlternativeLyricsAPI {
+         return selection
+     }
+ 
++    /// Tiered automatic resolver (no mid-song source switching):
++    ///   1. NetEase lyrics with a real (>=50% coverage) translation.
++    ///   2. Apple Music lyrics from AMLL `am-lyrics` with a real translation.
++    ///   3. QQ Music lyrics with a real translation.
++    ///   4. No real translation in any of the three: best original lyrics
++    ///      (Chinese songs keep best-quality original; foreign songs prefer AM -> QQ).
++    static func tieredAutomatic(track: Track, timeout: TimeInterval = 12,
++                                providers: [LyricsSource] = LyricsSource.providers,
++                                onChecked: SourceCheck? = nil,
++                                loader: @escaping @Sendable (LyricsSource) async throws -> [LyricsCandidate]) async throws -> LyricsSelection {
++        var seenSources = Set<LyricsSource>()
++        let uniqueSources = providers.filter { seenSources.insert($0).inserted }
++        let neteaseSource = uniqueSources.first { $0.provider == .netease }
++        let qqSource = uniqueSources.first { $0.provider == .qq }
++        let amKey = "am-direct"
++        let amGeneralKey = "src:" + LyricsSource.amll.rawValue
++
++        func list(_ state: TierFetchState) -> [LyricsCandidate] {
++            if case .loaded(let items) = state { return items }
++            return []
++        }
++        func settled(_ state: TierFetchState) -> Bool {
++            if case .pending = state { return false }
++            return true
++        }
++        func bestTranslated(_ candidates: [LyricsCandidate]) -> LyricsSelection? {
++            let valid = candidates.filter { candidate in
++                LyricsMatching.qualityScore(candidate.response, duration: track.duration, track: track) != nil
++                    && LyricTranslationQuality.hasRealTranslation(candidate.response, track: track)
++            }
++            return LyricsMatching.best(valid, for: track)
++        }
++        func bestOriginal(am: [LyricsCandidate], qq: [LyricsCandidate], ne: [LyricsCandidate], others: [LyricsCandidate]) -> LyricsSelection? {
++            let firstCandidate = ne.first ?? qq.first ?? am.first
++            let sampleLines = firstCandidate.map { LyricsParser.parse($0.response, track: track).lines } ?? []
++            if !LyricTranslationQuality.looksChinese(track: track, sampleLines: sampleLines) {
++                if let s = LyricsMatching.best(am, for: track) { return s }
++                if let s = LyricsMatching.best(qq, for: track) { return s }
++            }
++            return LyricsMatching.best(ne + am + qq + others, for: track)
++        }
++
++        let start = Date()
++        func elapsed() -> TimeInterval { Date().timeIntervalSince(start) }
++        struct TierEvent: Sendable {
++            let key: String
++            let candidates: [LyricsCandidate]?
++            let source: LyricsSource?
++            let failed: Bool
++            let isTick: Bool
++        }
++
++        return try await withTaskGroup(of: Void.self, returning: LyricsSelection.self) { group in
++            let (stream, continuation) = AsyncStream<TierEvent>.makeStream()
++            for source in uniqueSources {
++                let key = "src:" + source.rawValue
++                group.addTask {
++                    let r = await withTaskGroup(of: [LyricsCandidate]?.self, returning: [LyricsCandidate]?.self) { race in
++                        race.addTask {
++                            do { return try await loader(source) } catch Failure.noMatch { return [] } catch { return nil }
++                        }
++                        race.addTask {
++                            try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeout) * 1_000_000_000))
++                            return nil
++                        }
++                        let first = await race.next() ?? nil
++                        race.cancelAll()
++                        return first
++                    }
++                    let has = r.map { LyricsMatching.best($0, for: track) != nil } ?? false
++                    continuation.yield(TierEvent(key: key, candidates: r, source: source, failed: !has, isTick: false))
++                }
++            }
++            group.addTask {
++                let r = await withTaskGroup(of: [LyricsCandidate]?.self, returning: [LyricsCandidate]?.self) { race in
++                    race.addTask {
++                        do { return try await AMLLLyricsAPI.appleMusicCandidates(for: track) }
++                        catch Failure.noMatch { return [] } catch { return nil }
++                    }
++                    race.addTask {
++                        try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeout) * 1_000_000_000))
++                        return nil
++                    }
++                    let first = await race.next() ?? nil
++                    race.cancelAll()
++                    return first
++                }
++                continuation.yield(TierEvent(key: amKey, candidates: r, source: nil, failed: r == nil, isTick: false))
++            }
++            // Real 0.25 s heartbeat yields a tick on every interval so wait
++            // windows (5.5 s / 8.0 s / 10.5 s / 13 s) advance on schedule.
++            group.addTask {
++                for _ in 0..<60 {
++                    if Task.isCancelled { break }
++                    try? await Task.sleep(nanoseconds: 250_000_000)
++                    if Task.isCancelled { break }
++                    continuation.yield(TierEvent(key: "tick", candidates: nil, source: nil, failed: false, isTick: true))
++                }
++            }
++
++            var neState = TierFetchState.pending
++            var qqState = TierFetchState.pending
++            var amState = TierFetchState.pending
++            var amGeneralState = TierFetchState.pending
++            var otherResults: [LyricsCandidate] = []
++            var reportedSources = Set<LyricsSource>()
++            var reportedAMLLPositive = false
++            var reportedAMLLNegative = false
++            var neResolvedAt: TimeInterval?
++            var finalSelection: LyricsSelection?
++
++            for await event in stream {
++                if event.isTick {
++                    // Time-driven window checks below run on every heartbeat.
++                } else if event.key == amKey {
++                    amState = event.failed ? .failed : .loaded(event.candidates ?? [])
++                } else if event.key == amGeneralKey {
++                    amGeneralState = event.failed ? .failed : .loaded(event.candidates ?? [])
++                } else if let src = event.source {
++                    if src.provider == .netease { neState = event.failed ? .failed : .loaded(event.candidates ?? []) }
++                    if src.provider == .qq { qqState = event.failed ? .failed : .loaded(event.candidates ?? []) }
++                    if !event.failed && src != .amll && reportedSources.insert(src).inserted {
++                        let items = event.candidates ?? []
++                        await onChecked?(src, !items.isEmpty && LyricsMatching.best(items, for: track) != nil)
++                    }
++                    if src.provider != .netease && src.provider != .qq && src != .amll {
++                        otherResults.append(contentsOf: event.candidates ?? [])
++                    }
++                }
++
++                // Combined AMLL availability: true as soon as either AM route has
++                // lyrics, false only once both AM routes have settled empty.
++                if !reportedAMLLPositive && !reportedAMLLNegative {
++                    if LyricsMatching.best(list(amState) + list(amGeneralState), for: track) != nil {
++                        reportedAMLLPositive = true
++                        await onChecked?(.amll, true)
++                    } else if settled(amState) && settled(amGeneralState) {
++                        reportedAMLLNegative = true
++                        await onChecked?(.amll, false)
++                    }
++                }
++
++                let now = elapsed()
++                let neSettled = settled(neState) || neteaseSource == nil || now >= 5.5
++                if neSettled && neResolvedAt == nil { neResolvedAt = now }
++
++                // 1. NetEase real translation -> immediate winner.
++                if let win = bestTranslated(list(neState)) {
++                    finalSelection = win
++                } else if neSettled {
++                    // 2. AM (`am-lyrics`) real translation -> immediate winner.
++                    if let win = bestTranslated(list(amState)) {
++                        finalSelection = win
++                    } else {
++                        // Give AM a 3.5 s priority window after NetEase settles
++                        // before letting a faster QQ translation overtake it.
++                        let amWindowExpired = (neResolvedAt.map { now - $0 >= 3.5 } ?? false) || now >= 8.0
++                        let amReadyToSkip = settled(amState) || amWindowExpired
++                        if amReadyToSkip, let win = bestTranslated(list(qqState)) {
++                            // 3. QQ real translation.
++                            finalSelection = win
++                        } else {
++                            // 4. Original-lyric decision once all three are decided.
++                            let allThreeDecided = amReadyToSkip && (settled(qqState) || now >= 8.5)
++                            if allThreeDecided || now >= 10.5 {
++                                let others = otherResults.filter { c in
++                                    let p = c.source.provider
++                                    return p != .netease && p != .qq
++                                }
++                                if let win = bestOriginal(am: list(amState), qq: list(qqState), ne: list(neState), others: others) {
++                                    finalSelection = win
++                                }
++                            }
++                        }
++                    }
++                }
++
++                // 13.0 s hard fallback: never fail if any candidate already arrived.
++                if finalSelection == nil, now >= 13.0 {
++                    let pool = list(amState) + list(qqState) + list(neState) + otherResults
++                    finalSelection = LyricsMatching.best(pool, for: track)
++                }
++
++                if finalSelection != nil {
++                    group.cancelAll()
++                    continuation.finish()
++                    break
++                }
++            }
++            group.cancelAll()
++            continuation.finish()
++            if Task.isCancelled { throw CancellationError() }
++            guard let selection = finalSelection else { throw Failure.noMatch }
++            return selection
++        }
++    }
++
+     static func candidates(track: Track, source: LyricsSource) async throws -> [LyricsCandidate] {
+         try Task.checkCancellation()
+         if source == .automatic { return [] }
+@@ -506,3 +706,12 @@ enum AlternativeLyricsAPI {
+         }
+     }
+ }
++
++
++/// Three-state fetch progress for tier decisions (distinguishes "still loading"
++/// from "returned empty / failed").
++private enum TierFetchState {
++    case pending
++    case failed
++    case loaded([LyricsCandidate])
++}
