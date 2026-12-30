@@ -304,3 +304,4 @@ index bdab7d7..43df615 100644
 +            lyricsFocus: lyricsFocused ? 1 : 0)
          let previous = previous
          // CAMetalLayer must be visible before nextDrawable, but no Metal wait
+         // or command encoding is allowed to hold up the entrance/exit animation.

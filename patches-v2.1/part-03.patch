@@ -1,69 +1,65 @@
 diff --git a/Sources/Coda/Core/Models/LyricsMatching.swift b/Sources/Coda/Core/Models/LyricsMatching.swift
-index 0482d30..d2f7483 100644
+index 5d406c6..a74cbc7 100644
 --- a/Sources/Coda/Core/Models/LyricsMatching.swift
 +++ b/Sources/Coda/Core/Models/LyricsMatching.swift
-@@ -109,12 +109,23 @@ enum LyricsMatching {
-         return primary == candidate
+@@ -66,8 +66,8 @@ enum LyricsMatching {
+             return RecordingMatcher.normalized(words.map(\.text).joined()) == RecordingMatcher.normalized(line.text)
+         }.count
+         let wordBonus = 24 * Double(timed) / Double(lines.count)
+-        let translated = lines.filter { $0.translation?.isEmpty == false }.count
+-        return wordBonus + 2 * Double(translated) / Double(lines.count)
++        let translated = lines.filter { LyricTranslationQuality.isValid($0.translation, original: $0.text) }.count
++        return wordBonus + 14 * Double(translated) / Double(lines.count)
      }
  
-+    /// Rough isomorphic check for "covers / DJ remixes / live tributes" that only
-+    /// borrow the title of a famous song. Used when picking lyrics source tier.
-+    static func sharesArtist(_ trackArtists: [String], _ candidateArtists: [String]) -> Bool {
-+        let left = Set(trackArtists.map { normalizedArtist($0) }.filter { !$0.isEmpty })
-+        let right = Set(candidateArtists.map { normalizedArtist($0) }.filter { !$0.isEmpty })
-+        return !left.isDisjoint(with: right)
-+    }
-+
-     private static func normalizedTitle(_ value: String) -> String {
-         value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
-             .components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
-     }
-+
-+    private static func normalizedArtist(_ value: String) -> String {
-+        value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
-+            .components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
-+    }
- 
-     private static func stripDecorations(_ title: String) -> String {
-+        // Keep bracketed contents for matching check on both sides; only drop common suffixes.
-         title
-     }
+     static func isInstrumental(_ candidate: LyricsCandidate) -> Bool {
+@@ -161,3 +161,51 @@ actor LyricsSourceChecks {
+     private(set) var values: [LyricsSource: Bool] = [:]
+     func record(_ source: LyricsSource, _ hasLyrics: Bool) { values[source] = hasLyrics }
  }
 +
-+enum LyricsTierTranslationGate {
-+    /// Real translation line coverage required before a source is treated as
-+    /// "having a translation". Filters out TTML files carrying only 2~25% scattered
-+    /// translated lines, and blocks CJK characters from counting for Chinese songs.
-+    static func coverage(for lines: [LyricLine], track: Track?) -> Double {
-+        let candidates = lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-+        guard !candidates.isEmpty else { return 0 }
-+        let withTranslation = candidates.filter { line -> Bool in
-+            guard let t = line.translation?.trimmingCharacters(in: .whitespacesAndNewlines),
-+                  !t.isEmpty else { return false }
-+            return t != line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-+        }.count
-+        return Double(withTranslation) / Double(candidates.count)
++
++/// Shared definition of a "real translation": non-placeholder text that is not
++/// just a copy of the original line, and covers at least half of the song.
++/// Tiny partial translations (2-25% of lines) do not block a better tier.
++enum LyricTranslationQuality {
++    static let minCoverage: Double = 0.5
++
++    static func isValid(_ translation: String?, original: String) -> Bool {
++        guard let raw = translation?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return false }
++        if raw == "//" || raw == "/" { return false }
++        let key = RecordingMatcher.normalized(raw)
++        guard !key.isEmpty else { return false }
++        return key != RecordingMatcher.normalized(original)
 +    }
 +
-+    static func hasRealTranslation(_ lines: [LyricLine], track: Track?) -> Bool {
-+        coverage(for: lines, track: track) >= 0.5
++    static func coverage(in response: LyricResponse, track: Track?) -> Double {
++        let parsed = LyricsParser.parse(response, track: track)
++        guard !parsed.isInstrumental else { return 0 }
++        let lines = parsed.lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
++        guard !lines.isEmpty else { return 0 }
++        let translated = lines.filter { isValid($0.translation, original: $0.text) }.count
++        return Double(translated) / Double(lines.count)
 +    }
 +
-+    /// Fraction of non-whitespace characters that are Han ideographs. Chinese
-+    /// songs (most lyrics written in Han characters) are NOT given a "translation"
-+    /// merely because NetEase / QQ supply a CJK line (dialect / Mandarin rewrite
-+    /// or pseudo translation). Non-Chinese songs pass.
-+    static func isChineseLyric(_ lines: [LyricLine]) -> Bool {
-+        let sample = lines.prefix(30).map(\.text).joined()
-+        var han = 0, letters = 0
-+        for scalar in sample.unicodeScalars {
-+            if CharacterSet.whitespacesAndNewlines.contains(scalar) { continue }
-+            let v = scalar.value
-+            if (0x4E00...<=0x9FFF).contains(v) || (0x3400...<=0x4DBF).contains(v) {
-+                han += 1
++    static func hasRealTranslation(_ response: LyricResponse, track: Track?) -> Bool {
++        coverage(in: response, track: track) >= minCoverage
++    }
++
++    /// True when the song (from its lyric body or title) is mainly Chinese.
++    static func looksChinese(track: Track, sampleLines: [LyricLine]) -> Bool {
++        let text: String
++        if !sampleLines.isEmpty {
++            text = sampleLines.prefix(25).map(\.text).joined()
++        } else {
++            text = track.name
++        }
++        var han = 0
++        var letters = 0
++        for scalar in text.unicodeScalars {
++            if CharacterSet.alphanumerics.contains(scalar) {
 +                letters += 1
-+            } else if (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || (v >= 0x3040 && v <= 0x30FF) || (v >= 0xAC00 && v <= 0xD7A3) {
-+                letters += 1
++                if (0x4E00...0x9FFF).contains(scalar.value) { han += 1 }
 +            }
 +        }
 +        return letters > 0 && Double(han) / Double(letters) >= 0.5
@@ -103,49 +99,61 @@ index 23d41df..e7e7cf6 100644
 @@ -316,9 +329,14 @@ private final class SpectrumStore: @unchecked Sendable {
          hopCounter = 0
          previousMagnitudes.update(repeating: 0, count: Self.binCount)
-         for i in 0..<Self.bandCount {
-             detectors[i].reset()
-         }
-+        kickDetector.reset()
-+        snareDetector.reset()
-         onsets.reset()
-+        backgroundBeats.reset()
-         pendingBass = 0
-         pendingMelody = 0
+         for i in 0..<AudioSpectrum.bandCount { detectors[i] = SpectrumOnsetDetector() }
++        kickDetector = SpectrumOnsetDetector()
++        snareDetector = SpectrumOnsetDetector()
 +        pendingKick = 0
 +        pendingSnare = 0
-         os_unfair_lock_unlock(&lock)
-     }
- 
-@@ -351,6 +369,13 @@ private final class SpectrumStore: @unchecked Sendable {
-         let melodyOnset = detectors[2].process(melodyMag)
-         let trebleOnset = detectors[3].process(trebleMag)
- 
-+        // Independent kick (band 4, 40–120 Hz) and snare/transient (band 8, 2–5 kHz)
-+        // detectors for background motion modes; bar detectors above stay intact.
-+        let kickMag = bandMagnitudes[4]
-+        let snareMag = bandMagnitudes[8]
-+        let kickOnset = kickDetector.process(kickMag)
-+        let snareOnset = snareDetector.process(snareMag)
-+
-         os_unfair_lock_lock(&lock)
-         let previousFrame = self.frame
-         self.frame = (self.frame &+ 1) && 0x7fffffff
-@@ -363,9 +388,20 @@ private final class SpectrumStore: @unchecked Sendable {
-         let b = pendingBass
-         let m = pendingMelody
          pendingBass = 0
          pendingMelody = 0
-+
-+        // Take / accumulate pure kick and snare for background motion.
-+        let kickPrev = backgroundBeats.accumulateKick(kickOnset)
-+        _ = kickPrev
-+        backgroundBeats.accumulateSnare(snareOnset)
-         os_unfair_lock_unlock(&lock)
+         _ = onsets.take(now: AudioSpectrum.uptimeSeconds())
++        _ = backgroundBeats.take(now: AudioSpectrum.uptimeSeconds())
+         liveFlag.pointee = 0
+     }
+ 
+@@ -546,6 +564,8 @@ private final class SpectrumStore: @unchecked Sendable {
+ 
+         pendingBass *= expf(-dt / 0.15)
+         pendingMelody *= expf(-dt / 0.15)
++        pendingKick *= expf(-dt / 0.16)
++        pendingSnare *= expf(-dt / 0.14)
+         for i in 0..<Self.totalBands {
+             let lo = Int(binLo[i])
+             let hi = Int(binHi[i])
+@@ -570,6 +590,24 @@ private final class SpectrumStore: @unchecked Sendable {
+                 let onset = detectors[i].advance(flux: flux, audible: db > Self.silenceDB, delta: dt)
+                 if i == 0 { pendingBass = max(pendingBass, onset) }
+                 if i == 1 || i == 2 { pendingMelody = max(pendingMelody, onset) }
++            } else if i == 4 || i == 8 {
++                // Background band index 4 = 40–120 Hz (pure kick drum fundamental),
++                // index 8 = 2–5 kHz (snare crack / hi-hat transient).
++                let length = vDSP_Length(hi - lo + 1)
++                var zero: Float = 0
++                var flux: Float = 0
++                vDSP_vsub(previousMagnitudes.advanced(by: lo), 1, compressed.advanced(by: lo), 1,
++                          rise.advanced(by: lo), 1, length)
++                vDSP_vthres(rise.advanced(by: lo), 1, &zero, rise.advanced(by: lo), 1, length)
++                vDSP_sve(rise.advanced(by: lo), 1, &flux, length)
++                flux /= Float(hi - lo + 1)
++                if i == 4 {
++                    let onset = kickDetector.advance(flux: flux, audible: db > Self.silenceDB, delta: dt)
++                    pendingKick = max(pendingKick, onset)
++                } else {
++                    let onset = snareDetector.advance(flux: flux, audible: db > Self.silenceDB, delta: dt)
++                    pendingSnare = max(pendingSnare, onset)
++                }
+             }
+ 
+             // Move the window's edges toward what this band is actually doing:
+@@ -610,6 +648,11 @@ private final class SpectrumStore: @unchecked Sendable {
+             pendingBass = 0
+             pendingMelody = 0
+         }
++        if backgroundBeats.publish(bass: pendingKick, melody: pendingSnare,
++                                   now: AudioSpectrum.uptimeSeconds()) {
++            pendingKick = 0
++            pendingSnare = 0
++        }
+         if sawSignal { liveFlag.pointee = 1 }
      }
  }
-+
-+private extension SpectrumOnsetMailbox {
-+    func accumulateKick(_ value: Float) -> Float { value }
-+    func accumulateSnare(_ value: Float) {}
-+}
