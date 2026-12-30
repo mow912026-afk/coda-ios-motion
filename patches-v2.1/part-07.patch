@@ -1,0 +1,115 @@
+diff --git a/Sources/Coda/Features/Pages/SettingsView.swift b/Sources/Coda/Features/Pages/SettingsView.swift
+index 5065884..445fbbf 100644
+--- a/Sources/Coda/Features/Pages/SettingsView.swift
++++ b/Sources/Coda/Features/Pages/SettingsView.swift
+@@ -232,6 +232,17 @@ private struct GeneralSettingsPage: View {
+                     Text("多来源并发补位，视频下载后本地缓存复用；匹配不到动效或进入歌词页时显示原版流体背景与封面。")
+                 }
+             }
++            Section {
++                Picker("背景律动强度", selection: $settings.backgroundMotionIntensity) {
++                    ForEach(BackgroundMotionIntensity.allCases) { level in
++                        Text(level.title).tag(level)
++                    }
++                }
++            } header: {
++                Text("背景律动")
++            } footer: {
++                Text("「柔和」为原版安静呼吸；「适中」和「明显」让流体背景随底鼓与节奏有力跳动（光斑脉冲，60fps）。歌词页只变化色彩与光斑形态、不闪亮度，看歌词更清晰。动态封面播放时流体背景休息。")
++            }
+         }
+         .settingsPageTitle("通用")
+         #endif
+diff --git a/Sources/Coda/Features/Player/AppleMusicLyricsColumn.swift b/Sources/Coda/Features/Player/AppleMusicLyricsColumn.swift
+index 44624fc..9987acb 100644
+--- a/Sources/Coda/Features/Player/AppleMusicLyricsColumn.swift
++++ b/Sources/Coda/Features/Player/AppleMusicLyricsColumn.swift
+@@ -110,7 +110,12 @@ struct AppleMusicLyricsColumn: View {
+ 
+     private func primaryFontSize(width: CGFloat) -> CGFloat {
+         // Whole points: a live resize must not retypeset every row each frame.
+-        min(48, max(36, 36 + (width - 600) * 0.035)).rounded()
++        // On phones aim for 27–30 pt so long lines wrap comfortably instead of
++        // crowding the screen at 36 pt; wide screens keep the original formula.
++        if width < 600 {
++            return min(30, max(27, (width * 0.074).rounded()))
++        }
++        return min(48, max(36, 36 + (width - 600) * 0.035)).rounded()
+     }
+ 
+     var body: some View {
+@@ -118,7 +123,7 @@ struct AppleMusicLyricsColumn: View {
+             let fontSize = primaryFontSize(width: viewport.size.width)
+             ScrollViewReader { proxy in
+                 ScrollView(showsIndicators: false) {
+-                    LazyVStack(alignment: .leading, spacing: 25 * fontSize / 36) {
++                    LazyVStack(alignment: .leading, spacing: fontSize * 0.82) {
+                         Color.clear.frame(height: viewport.size.height * anchor.y + overscan)
+                         ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { index, line in
+                             AppleMusicLyricRow(
+@@ -843,15 +848,25 @@ private struct AppleMusicLyricRow: View, Equatable {
+         isActive && !(settings.verbatimLyrics && line.words?.isEmpty == false)
+     }
+ 
+-    private var annotationFont: Font {
+-        let showsRomanization = settings.lyricsAnnotation == .romaji && line.romaji != nil
++    private var romanizationFont: Font {
+         #if os(iOS)
+-        let size = UIFont.preferredFont(forTextStyle: showsRomanization ? .callout : .title3).pointSize
++        let size = UIFont.preferredFont(forTextStyle: .callout).pointSize
+         #else
+-        // Match iOS Callout and Title 3 at the default text size.
+-        let size: CGFloat = showsRomanization ? 16 : 20
++        let size: CGFloat = 16
+         #endif
+-        return .system(size: size, weight: .bold)
++        return .system(size: size, weight: .medium)
++    }
++
++    /// Translation sits below the bold primary line at a lighter weight and
++    /// ~55% of the primary size (≈16 pt beside a 29 pt lyric), with breathing
++    /// line spacing of its own when a translation wraps.
++    private var translationFont: Font {
++        let size = min(21, max(15, (fontSize * 0.56).rounded()))
++        return .system(size: size, weight: .medium)
++    }
++
++    private var backgroundTranslationFont: Font {
++        .system(size: max(14, min(18, (fontSize * 0.5).rounded())), weight: .medium)
+     }
+ 
+     private var annotationColor: Color {
+@@ -862,7 +877,8 @@ private struct AppleMusicLyricRow: View, Equatable {
+     private var romanization: some View {
+         if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
+             Text(romaji)
+-                .font(annotationFont)
++                .font(romanizationFont)
++                .lineSpacing(3)
+                 .foregroundStyle(annotationColor)
+                 .padding(.bottom, 5)
+         }
+@@ -882,7 +898,8 @@ private struct AppleMusicLyricRow: View, Equatable {
+                 .opacity(0.78)
+                 if settings.showLyricsTranslation && let translation = background.translation {
+                     Text(translation)
+-                        .font(annotationFont)
++                        .font(backgroundTranslationFont)
++                        .lineSpacing(3)
+                         .padding(.top, 4)
+                         .foregroundStyle(annotationColor)
+                 }
+@@ -903,9 +920,10 @@ private struct AppleMusicLyricRow: View, Equatable {
+                 )
+                 if settings.showLyricsTranslation && let translation = line.translation {
+                     Text(translation)
+-                        .font(annotationFont)
+-                        .padding(.top, 7)
+-                        .padding(.bottom, 4)
++                        .font(translationFont)
++                        .lineSpacing(fontSize * 0.16)
++                        .padding(.top, 6)
++                        .padding(.bottom, 2)
+                         .foregroundStyle(annotationColor)
+                 }
+                 backgroundVocal
