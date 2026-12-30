@@ -98,7 +98,7 @@ index 0000000000000000000000000000000000000000..c32846a716ea3964d4487097cb4d2fa6
 +        return (1.0, 1.0)
 +    }
 +}
-+diff --git a/Sources/Coda/Core/Player/AutoMix/AutoMixVisualBridge.swift b/Sources/Coda/Core/Player/AutoMix/AutoMixVisualBridge.swift
+diff --git a/Sources/Coda/Core/Player/AutoMix/AutoMixVisualBridge.swift b/Sources/Coda/Core/Player/AutoMix/AutoMixVisualBridge.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..635cf348f078e2c1cb31bfe6ecb0a15ff845565a
 --- /dev/null
@@ -637,7 +637,7 @@ index 0000000000000000000000000000000000000000..635cf348f078e2c1cb31bfe6ecb0a15f
 +        }
 +    }
 +}
-+diff --git a/Sources/Coda/Features/Player/CoverDissolveHostView.swift b/Sources/Coda/Features/Player/CoverDissolveHostView.swift
+diff --git a/Sources/Coda/Features/Player/CoverDissolveHostView.swift b/Sources/Coda/Features/Player/CoverDissolveHostView.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..bbac352a1e714667055a9aea4dcdaecad3bc1f78
 --- /dev/null
