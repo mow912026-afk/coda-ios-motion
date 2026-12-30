@@ -1,0 +1,211 @@
+diff --git a/Sources/Coda/Features/Detail/PlaylistDetailView.swift b/Sources/Coda/Features/Detail/PlaylistDetailView.swift
+index f3d9966..6a59685 100644
+--- a/Sources/Coda/Features/Detail/PlaylistDetailView.swift
++++ b/Sources/Coda/Features/Detail/PlaylistDetailView.swift
+@@ -50,6 +50,9 @@ struct PlaylistDetailView: View {
+ 
+     @State private var refreshGate = PanelRefreshGate()
+     @StateObject private var model: PlaylistContent
++#if os(iOS)
++    @StateObject private var locatorState: PlaylistLocatorState
++#endif
+     @ObservedObject private var downloads = DownloadManager.shared
+     // This page only sends playback commands; individual rows observe playback.
+     private let player = PlayerService.shared
+@@ -75,6 +78,9 @@ struct PlaylistDetailView: View {
+         self.recommendationContext = recommendationContext
+         self.onDeleted = onDeleted
+         _model = StateObject(wrappedValue: PlaylistContent(playlistID: playlistID))
++#if os(iOS)
++        _locatorState = StateObject(wrappedValue: PlaylistLocatorState())
++#endif
+     }
+ 
+     /// Account metadata is already available when the sidebar opens liked songs.
+@@ -137,7 +143,25 @@ struct PlaylistDetailView: View {
+                 .panelRefresh(key: "playlist:\(playlistID):\(account.libraryRevision):\(downloads.network.isKnown):\(downloads.network.connected)") {
+                     await loadPlaylist(force: $0)
+                 }
+-
++                #if os(iOS)
++                .simultaneousGesture(
++                    DragGesture(minimumDistance: 12)
++                        .onChanged { _ in locatorState.noteManualDrag() }
++                )
++                .overlay(alignment: .bottomTrailing) {
++                    PlaylistCurrentTrackLocator(
++                        proxy: proxy,
++                        tracks: model.loadedScope == account.offlineScope ? model.filteredTracks : [],
++                        memberIDs: Set(model.detail?.trackIds.map(\.id) ?? model.tracks.map(\.id)),
++                        isLoadingMore: model.isLoadingMore,
++                        isLoading: model.isLoading,
++                        filter: $model.filter,
++                        locator: locatorState
++                    )
++                    .padding(.trailing, 18)
++                    .padding(.bottom, 112)
++                }
++                #endif
+         }
+         .phoneCoverFlow(title: displayedDetail?.name ?? "", tracks: model.loadedScope == account.offlineScope ? playable : [],
+                         isLoading: model.isLoading, cover: displayedDetail?.coverURL, source: displayedDetail?.playSource ?? .playlist(playlistID),
+@@ -446,3 +470,159 @@ struct PlaylistDetailView: View {
+         MusicLibraryHeaderSkeleton()
+     }
+ }
++
++
++#if os(iOS)
++/// Lightweight coordinator shared between the manual-drag gesture on the list
++/// and the floating locator button. `followPaused` is @Published but flips only
++/// twice per drag pause window, so scrolling does not re-render the whole page.
++private final class PlaylistLocatorState: ObservableObject {
++    private(set) var lastManualDragAt: Date = .distantPast
++    @Published private(set) var followPaused = false
++    @Published var isLocating = false
++    private var resumeTask: Task<Void, Never>?
++
++    var canAutoFollow: Bool {
++        Date().timeIntervalSince(lastManualDragAt) > 4.5
++    }
++
++    func noteManualDrag() {
++        lastManualDragAt = Date()
++        if !followPaused { followPaused = true }
++        resumeTask?.cancel()
++        resumeTask = Task { @MainActor [weak self] in
++            try? await Task.sleep(nanoseconds: 4_600_000_000)
++            guard !Task.isCancelled, let self else { return }
++            if Date().timeIntervalSince(self.lastManualDragAt) >= 4.5 {
++                self.followPaused = false
++            }
++        }
++    }
++
++    func resumeAutoFollow() {
++        resumeTask?.cancel()
++        lastManualDragAt = .distantPast
++        followPaused = false
++    }
++}
++
++/// NetEase-style "jump to current song" pill in the bottom-right corner plus
++/// polite auto-follow on track changes (manual list scrolling pauses following).
++private struct PlaylistCurrentTrackLocator: View {
++    let proxy: ScrollViewProxy
++    let tracks: [Track]
++    let memberIDs: Set<Int>
++    let isLoadingMore: Bool
++    let isLoading: Bool
++    @Binding var filter: String
++    @ObservedObject var locator: PlaylistLocatorState
++
++    @ObservedObject private var player = PlayerService.shared
++    @Environment(\.colorScheme) private var colorScheme
++
++    private var currentTrackID: Int? { player.currentTrack?.id }
++
++    private func findCurrent(in list: [Track]) -> Track? {
++        guard let current = player.currentTrack else { return nil }
++        return list.first { $0.id == current.id }
++    }
++
++    private var isMemberOfPlaylist: Bool {
++        guard let id = currentTrackID else { return false }
++        return memberIDs.contains(id) || tracks.contains { $0.id == id }
++    }
++
++    var body: some View {
++        Group {
++            if isMemberOfPlaylist {
++                Button {
++                    jumpToCurrent(userInitiated: true)
++                } label: {
++                    ZStack {
++                        Circle()
++                            .fill(.regularMaterial)
++                            .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.14), radius: 8, y: 3)
++                        Circle()
++                            .strokeBorder(locator.followPaused ? Theme.accent.opacity(0.85) : Color.primary.opacity(0.1), lineWidth: locator.followPaused ? 1.5 : 1)
++                        if locator.isLocating {
++                            ProgressView()
++                                .scaleEffect(0.75)
++                        } else {
++                            Image(systemName: "scope")
++                                .font(.system(size: 20, weight: .medium))
++                                .foregroundStyle(locator.followPaused ? Theme.accent : Color.primary)
++                        }
++                    }
++                    .frame(width: 46, height: 46)
++                    .contentShape(Circle())
++                }
++                .buttonStyle(.plain)
++                .accessibilityLabel("定位到当前播放")
++                .accessibilityHint("滚动到正在播放的歌曲并恢复自动跟随")
++                .transition(.scale.combined(with: .opacity))
++            }
++        }
++        .animation(.easeInOut(duration: 0.2), value: isMemberOfPlaylist)
++        .onChange(of: currentTrackID) { newID in
++            guard newID != nil else { return }
++            // Auto-follow on song change unless the user just scrolled manually.
++            guard locator.canAutoFollow else { return }
++            jumpToCurrent(userInitiated: false)
++        }
++    }
++
++    private func jumpToCurrent(userInitiated: Bool) {
++        guard !locator.isLocating else { return }
++        if userInitiated { locator.resumeAutoFollow() }
++        let dragStampAtStart = locator.lastManualDragAt
++        Task { @MainActor in
++            if userInitiated {
++                locator.isLocating = true
++                defer { locator.isLocating = false }
++            }
++            // Let a track change settle a beat before moving the list.
++            if !userInitiated {
++                try? await Task.sleep(nanoseconds: 160_000_000)
++                guard locator.canAutoFollow else { return }
++            }
++            // 1. Reveal the song if a local search filter hides it.
++            if findCurrent(in: tracks) == nil, !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++                filter = ""
++                try? await Task.sleep(nanoseconds: 180_000_000)
++            }
++            // 2. Wait for remaining paginated batches if the song is a member
++            //    but has not been loaded into `tracks` yet.
++            var waited: TimeInterval = 0
++            while findCurrent(in: tracks) == nil, waited < 20 {
++                if !isLoadingMore && !isLoading && waited >= 1.0 { break }
++                try? await Task.sleep(nanoseconds: 200_000_000)
++                waited += 0.2
++                if !userInitiated, locator.lastManualDragAt > dragStampAtStart { return }
++            }
++            guard let target = findCurrent(in: tracks) else { return }
++
++            // 3. Converge on the row in the outer ScrollView. Lazy stacks estimate
++            //    off-screen row heights, so a few spaced passes land precisely.
++            NotificationCenter.default.post(name: .sceneProgrammaticJump, object: nil)
++            let passes = userInitiated ? 5 : 3
++            for step in 0..<passes {
++                if userInitiated {
++                    withAnimation(step == 0 ? .easeInOut(duration: 0.3) : .easeOut(duration: 0.2)) {
++                        proxy.scrollTo(String(target.id), anchor: .center)
++                    }
++                } else {
++                    withAnimation(.easeInOut(duration: 0.32)) {
++                        proxy.scrollTo(String(target.id), anchor: .center)
++                    }
++                }
++                if step < passes - 1 {
++                    try? await Task.sleep(nanoseconds: 210_000_000)
++                    // Yield immediately if the user grabs and scrolls the list mid-jump.
++                    if locator.lastManualDragAt > dragStampAtStart { break }
++                }
++            }
++            NotificationCenter.default.post(name: .sceneProgrammaticJump, object: nil)
++        }
++    }
++}
++#endif

@@ -1,0 +1,315 @@
+diff --git a/Sources/Coda/DesignSystem/RubyText.swift b/Sources/Coda/DesignSystem/RubyText.swift
+index 71ac7db..3c9f003 100644
+--- a/Sources/Coda/DesignSystem/RubyText.swift
++++ b/Sources/Coda/DesignSystem/RubyText.swift
+@@ -11,6 +11,10 @@ enum RubyAttributedString {
+         var rubyScale: CGFloat
+         var alignment: NSTextAlignment
+         var rounded: Bool
++        /// Extra spacing inside a wrapped line (points ratio of `size`). Both
++        /// `lineSpacing` and `paragraphSpacing` use it so manual `\n` breaks and
++        /// Core Text soft wraps share the exact same line-to-line distance.
++        var lineSpacingRatio: CGFloat = 0
+     }
+ 
+     /// `alphas` carries one opacity per character of the base text, for the
+@@ -28,6 +32,8 @@ enum RubyAttributedString {
+         // just leaves a dead band above the text.
+         let paragraph = NSMutableParagraphStyle()
+         paragraph.alignment = style.alignment
++        paragraph.lineSpacing = style.size * style.lineSpacingRatio
++        paragraph.paragraphSpacing = style.size * style.lineSpacingRatio
+ 
+         let baseAttributes: [NSAttributedString.Key: Any] = [
+             .font: baseFont,
+@@ -38,6 +44,12 @@ enum RubyAttributedString {
+         let output = NSMutableAttributedString()
+         var cursor = 0
+         for segment in segments {
++            // Standalone newline segments break lines without consuming a base
++            // character position in `alphas` / karaoke timing.
++            if segment.ruby == nil, segment.text == "\n" {
++                output.append(NSAttributedString(string: "\n", attributes: baseAttributes))
++                continue
++            }
+             let start = cursor
+             cursor += segment.text.count
+             let span = alphas.map { a in (start..<cursor).map { $0 < a.count ? a[$0] : 1 } }
+@@ -98,7 +110,7 @@ enum RubyAttributedString {
+         return piece
+     }
+ 
+-    private static func font(
++    static func font(
+         _ size: CGFloat, _ weight: PlatformFont.Weight, _ rounded: Bool
+     ) -> PlatformFont {
+         let base = PlatformFont.systemFont(ofSize: size, weight: weight)
+@@ -157,6 +169,7 @@ struct RubyText: View, Animatable {
+     private var alignment: NSTextAlignment
+     private var rounded: Bool
+     private var alphas: [Double]?
++    private var lineSpacingRatio: CGFloat
+ 
+     init(
+         segments: [RubySegment],
+@@ -167,7 +180,8 @@ struct RubyText: View, Animatable {
+         rubyScale: CGFloat = 0.5,
+         alignment: NSTextAlignment = .left,
+         rounded: Bool = false,
+-        alphas: [Double]? = nil
++        alphas: [Double]? = nil,
++        lineSpacingRatio: CGFloat = 0
+     ) {
+         self.segments = segments
+         self.size = size
+@@ -178,6 +192,7 @@ struct RubyText: View, Animatable {
+         self.alignment = alignment
+         self.rounded = rounded
+         self.alphas = alphas
++        self.lineSpacingRatio = lineSpacingRatio
+     }
+ 
+     /// The glyphs are drawn by hand, so SwiftUI cannot interpolate them the way
+@@ -201,7 +216,8 @@ struct RubyText: View, Animatable {
+             rubyColor: PlatformColor(rubyColor),
+             rubyScale: rubyScale,
+             alignment: alignment,
+-            rounded: rounded
++            rounded: rounded,
++            lineSpacingRatio: lineSpacingRatio
+         )
+         let attributed = RubyAttributedString.make(segments, style: style, alphas: alphas)
+ 
+@@ -286,3 +302,232 @@ private extension PlatformColor {
+         withAlphaComponent(cgColor.alpha * CGFloat(level))
+     }
+ }
++
++
++/// Balanced line breaking for long lyrics (AMLL-style even line lengths).
++///
++/// Produces `RubySegment`s with standalone `"\n"` segments inserted at chosen
++/// break points. The base text (ignoring those `"\n"` segments) is byte-for-byte
++/// identical to `base`, so karaoke timings and `alphas` keep matching character
++/// positions while static `RubyText` and `KaraokeGlyphRenderer` wrap identically.
++enum LyricBalancedLayout {
++    static let lineSpacingRatio: CGFloat = 0.18
++    private static let cacheLock = NSLock()
++
++    private struct Token {
++        let text: String
++        let ruby: String?
++        let utf16Start: Int
++        /// Boundary right after this token.
++        let afterChar: String
++    }
++
++    private struct CacheKey: Hashable {
++        let signature: String
++        let size: CGFloat
++        let weightRaw: CGFloat
++        let rounded: Bool
++        let maxWidth: Int
++    }
++
++    private static var cache: [CacheKey: [RubySegment]] = [:]
++
++    static func segments(base: [RubySegment], size: CGFloat, weight: PlatformFont.Weight,
++                         rounded: Bool, maxWidth: CGFloat) -> [RubySegment] {
++        guard maxWidth.isFinite, maxWidth > 40, !base.isEmpty else { return base }
++        let plainText = base.map(\.text).joined()
++        guard plainText.count >= 6 else { return base }
++
++        let key = CacheKey(
++            signature: plainText + "\u{1}" + base.map { ($0.ruby ?? "") }.joined(separator: "\u{2}"),
++            size: size,
++            weightRaw: weight.rawValue,
++            rounded: rounded,
++            maxWidth: Int(maxWidth.rounded(.down))
++        )
++        cacheLock.lock()
++        if let cached = cache[key] {
++            cacheLock.unlock()
++            return cached
++        }
++        cacheLock.unlock()
++
++        let result = compute(base: base, size: size, weight: weight, rounded: rounded, maxWidth: key.maxWidth == 0 ? maxWidth : CGFloat(key.maxWidth))
++
++        cacheLock.lock()
++        if cache.count >= 256 { cache.removeAll(keepingCapacity: true) }
++        cache[key] = result
++        cacheLock.unlock()
++        return result
++    }
++
++    private static func compute(base: [RubySegment], size: CGFloat, weight: PlatformFont.Weight,
++                                rounded: Bool, maxWidth: CGFloat) -> [RubySegment] {
++        let font = RubyAttributedString.font(size, weight, rounded)
++        let attrs: [NSAttributedString.Key: Any] = [.font: font]
++
++        // Tokenize: ruby runs stay whole; Latin words stay whole (trailing space
++        // attached to the word so breaks never start a line with a space).
++        var tokens: [Token] = []
++        var utf16Pos = 0
++        func measure(_ s: String) -> CGFloat {
++            CGFloat((s as NSString).size(withAttributes: attrs).width)
++        }
++        for segment in base {
++            if let ruby = segment.ruby, !ruby.isEmpty {
++                tokens.append(Token(text: segment.text, ruby: ruby, utf16Start: utf16Pos, afterChar: String(segment.text.last ?? " ")))
++                utf16Pos += (segment.text as NSString).length
++                continue
++            }
++            var current = ""
++            var currentStart = utf16Pos
++            var currentIsLatinWord = false
++            func flush() {
++                guard !current.isEmpty else { return }
++                tokens.append(Token(text: current, ruby: nil, utf16Start: currentStart, afterChar: String(current.last ?? " ")))
++                utf16Pos += (current as NSString).length
++                current = ""
++            }
++            for ch in segment.text {
++                if ch == "\n" || ch == "\r" {
++                    flush()
++                    continue
++                }
++                if ch.isWhitespace {
++                    if current.isEmpty {
++                        // Keep leading space inside its own token; DP never breaks before it.
++                        tokens.append(Token(text: String(ch), ruby: nil, utf16Start: utf16Pos, afterChar: " "))
++                        utf16Pos += (String(ch) as NSString).length
++                    } else {
++                        current.append(ch)
++                        flush()
++                    }
++                    continue
++                }
++                let isLatinPart = ch.isASCII && (ch.isLetter || ch.isNumber || ch == "'" || ch == "’" || ch == "-" || ch == "&")
++                if isLatinPart {
++                    if current.isEmpty {
++                        currentStart = utf16Pos
++                        currentIsLatinWord = true
++                    } else if !currentIsLatinWord {
++                        flush()
++                        currentStart = utf16Pos
++                        currentIsLatinWord = true
++                    }
++                    current.append(ch)
++                } else {
++                    flush()
++                    currentStart = utf16Pos
++                    currentIsLatinWord = false
++                    current.append(ch)
++                    flush()
++                }
++            }
++            flush()
++        }
++
++        let n = tokens.count
++        guard n > 1 else { return base }
++        var prefixWidth = [CGFloat](repeating: 0, count: n + 1)
++        for i in 0..<n {
++            prefixWidth[i + 1] = prefixWidth[i] + measure(tokens[i].text)
++        }
++        let limit = max(40, maxWidth - 4)
++        // Fits on one line already -> keep untouched.
++        if prefixWidth[n] <= limit { return base }
++
++        // Word boundaries from CFStringTokenizer (built-in Chinese/English segmentation).
++        let plainJoined = tokens.map(\.text).joined()
++        let cfJoined = plainJoined as CFString
++        let cfLength = CFStringGetLength(cfJoined)
++        var wordStarts = Set<Int>()
++        if cfLength > 0 {
++            let tokenizer = CFStringTokenizerCreate(nil, cfJoined, CFRangeMake(0, cfLength), kCFStringTokenizerUnitWord, nil)
++            while !CFStringTokenizerAdvanceToNextToken(tokenizer).isEmpty {
++                let range = CFStringTokenizerGetCurrentTokenRange(tokenizer)
++                if range.location != kCFNotFound { wordStarts.insert(range.location) }
++            }
++        }
++
++        let noBreakOpeners = Set("“‘「『（《([{")
++        let noStartClosers = Set("，。！？、；：,.!?;:)）]】》」』”’%")
++        let preferBreakAfter = Set("，。！？、；：,.!?;”’」』）》）)")
++
++        func breakPenalty(before index: Int) -> CGFloat {
++            guard index > 0, index < n else { return 0 }
++            let prevTail = tokens[index - 1].afterChar
++            let nextHead = tokens[index].text.first.map(String.init) ?? ""
++            if noBreakOpeners.contains(prevTail) { return limit * limit * 50 }
++            if noStartClosers.contains(nextHead) { return limit * limit * 50 }
++            if preferBreakAfter.contains(prevTail) { return -limit * limit * 0.06 }
++            if tokens[index - 1].text.contains(" ") { return 0 } // after a space = clean word break
++            if wordStarts.contains(tokens[index].utf16Start) { return limit * limit * 0.04 }
++            return limit * limit * 0.45 // mid-word CJK cut discouraged
++        }
++
++        // Precompute penalty table (n <= ~120, O(n) memory).
++        var penalties = [CGFloat](repeating: 0, count: n + 1)
++        for i in 1..<n { penalties[i] = breakPenalty(before: i) }
++
++        let target = maxWidth * 0.88
++        var dp = [CGFloat](repeating: .infinity, count: n + 1)
++        var prev = [Int](repeating: 0, count: n + 1)
++        dp[0] = 0
++        for j in 1...n {
++            var i = j - 1
++            while i >= 0 {
++                let w = prefixWidth[j] - prefixWidth[i]
++                // Single oversized token may occupy its own line.
++                if w > limit && j - i > 1 {
++                    if prefixWidth[i + 1] - prefixWidth[i] <= limit { break }
++                    i -= 1
++                    continue
++                }
++                if dp[i].isFinite {
++                    let diff = target - w
++                    let fillWeight: CGFloat = j == n ? 0.45 : 1.0
++                    let cost = diff * diff * fillWeight + penalties[i]
++                    if dp[i] + cost < dp[j] {
++                        dp[j] = dp[i] + cost
++                        prev[j] = i
++                    }
++                }
++                i -= 1
++            }
++        }
++        guard dp[n].isFinite else { return base }
++
++        var breaks = Set<Int>()
++        var cursor = n
++        while cursor > 0 {
++            let p = prev[cursor]
++            if p > 0 { breaks.insert(p) }
++            cursor = p
++        }
++        guard !breaks.isEmpty else { return base }
++
++        // Rebuild segments, merging adjacent plain text runs and keeping ruby runs intact.
++        var out: [RubySegment] = []
++        var pendingText = ""
++        func flushPending() {
++            guard !pendingText.isEmpty else { return }
++            out.append(RubySegment(pendingText))
++            pendingText = ""
++        }
++        for (idx, token) in tokens.enumerated() {
++            if breaks.contains(idx) {
++                flushPending()
++                out.append(RubySegment("\n"))
++            }
++            if let ruby = token.ruby {
++                flushPending()
++                out.append(RubySegment(token.text, ruby: ruby))
++            } else {
++                pendingText += token.text
++            }
++        }
++        flushPending()
++        return out
++    }
++
++}
