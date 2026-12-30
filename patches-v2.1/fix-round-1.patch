@@ -1,0 +1,60 @@
+diff --git a/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift b/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift
+index 17b44f6..260d2ff 100644
+--- a/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift
++++ b/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift
+@@ -47,8 +47,9 @@ enum AMLLLyricsAPI {
+ 
+         var results: [LyricsCandidate] = []
+         func fetch(id: String, matchedByID: Bool) async {
+-            guard results.count < 2, let path = Folder.appleMusic.rawValue + "/\(id).ttml",
+-                  let ttml = try? await file(path: path),
++            guard results.count < 2 else { return }
++            let path = Folder.appleMusic.rawValue + "/\(id).ttml"
++            guard let ttml = try? await file(path: path),
+                   let found = candidate(ttml: ttml, id: id, track: track, matchedByID: matchedByID)
+             else { return }
+             results.append(found)
+diff --git a/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift b/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
+index fb05080..08f1b29 100644
+--- a/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
++++ b/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
+@@ -267,7 +267,7 @@ enum AlternativeLyricsAPI {
+             let isTick: Bool
+         }
+ 
+-        return try await withTaskGroup(of: Void.self, returning: LyricsSelection.self) { group in
++        let selection = await withTaskGroup(of: Void.self, returning: LyricsSelection?.self) { group in
+             let (stream, continuation) = AsyncStream<TierEvent>.makeStream()
+             for source in uniqueSources {
+                 let key = "src:" + source.rawValue
+@@ -406,10 +406,11 @@ enum AlternativeLyricsAPI {
+             }
+             group.cancelAll()
+             continuation.finish()
+-            if Task.isCancelled { throw CancellationError() }
+-            guard let selection = finalSelection else { throw Failure.noMatch }
+-            return selection
++            if Task.isCancelled { return nil }
++            return finalSelection
+         }
++        guard let selection else { throw Failure.noMatch }
++        return selection
+     }
+ 
+     static func candidates(track: Track, source: LyricsSource) async throws -> [LyricsCandidate] {
+diff --git a/Sources/Coda/Features/Player/KaraokeGlyphRenderer.swift b/Sources/Coda/Features/Player/KaraokeGlyphRenderer.swift
+index 9367cfb..a0d1c65 100644
+--- a/Sources/Coda/Features/Player/KaraokeGlyphRenderer.swift
++++ b/Sources/Coda/Features/Player/KaraokeGlyphRenderer.swift
+@@ -239,9 +239,9 @@ struct KaraokeGlyphRenderer {
+         for character in string.string {
+             let length = String(character).utf16.count
+             if character == "\n" || character == "\r" {
+-                timingIndexAtUTF16.append(contentsOf: repeatElement(nil, count: length))
++                timingIndexAtUTF16.append(contentsOf: [Int?](repeating: nil, count: length))
+             } else {
+-                timingIndexAtUTF16.append(contentsOf: repeatElement(nonNewlineIndex, count: length))
++                timingIndexAtUTF16.append(contentsOf: [Int?](repeating: nonNewlineIndex, count: length))
+                 nonNewlineIndex += 1
+             }
+         }
