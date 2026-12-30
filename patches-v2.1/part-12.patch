@@ -1,0 +1,124 @@
+diff --git a/Sources/Coda/Features/Player/NowPlayingView.swift b/Sources/Coda/Features/Player/NowPlayingView.swift
+index 790b86e..68912c6 100644
+--- a/Sources/Coda/Features/Player/NowPlayingView.swift
++++ b/Sources/Coda/Features/Player/NowPlayingView.swift
+@@ -215,7 +215,8 @@ struct NowPlayingView: View {
+         #endif
+         // The flowing background rests while the motion cover hides it.
+         return NowPlayingFluidBackground(artwork: artworkImage, artworkKey: player.currentTrack?.album.picUrl,
+-                                         colors: colors, playing: player.isPlaying && !immersive)
++                                         colors: colors, playing: player.isPlaying && !immersive,
++                                         lyricsFocused: showsSingleColumnLyrics)
+             .environment(\.colorScheme, backgroundColorScheme)
+             #if os(iOS)
+             .overlay {
+@@ -1395,11 +1396,13 @@ struct LyricMainText: View {
+     let weight: Font.Weight
+     let verbatim: Bool
+     var inactiveOpacity: Double = 0.45
++    @State private var measuredTextWidth: CGFloat = 0
+ 
+     var body: some View {
+         let words = line.words ?? []
+         let wordTimed = verbatim && !words.isEmpty
+         let karaoke = isActive && wordTimed
++        let spacingRatio = LyricBalancedLayout.lineSpacingRatio
+         // The same static Core Text typesetting owns row geometry in both
+         // modes: SwiftUI's Text may wrap elsewhere, so the line would rewrap
+         // when it activates. The resting ink also keeps one color; brightening
+@@ -1407,12 +1410,23 @@ struct LyricMainText: View {
+         LyricText(
+             line: line, size: size, weight: weight,
+             color: .white.opacity(isActive && !wordTimed ? 1 : (verbatim ? min(inactiveOpacity, 0.25) : inactiveOpacity)),
+-            coreTextLayout: wordTimed
++            coreTextLayout: true,
++            balancedWidth: measuredTextWidth > 0 ? measuredTextWidth : nil,
++            lineSpacingRatio: spacingRatio
+         )
++        .onGeometryChange(for: CGFloat.self) { proxy in
++            proxy.size.width
++        } action: { newWidth in
++            if newWidth.isFinite, abs(newWidth - measuredTextWidth) > 0.5 {
++                measuredTextWidth = newWidth
++            }
++        }
+         .opacity(karaoke ? 0 : 1)
+         .overlay(alignment: .topLeading) {
+             if karaoke {
+-                ActiveKaraokeLyricText(line: line, words: words, size: size, weight: weight)
++                ActiveKaraokeLyricText(line: line, words: words, size: size, weight: weight,
++                                       balancedWidth: measuredTextWidth > 0 ? measuredTextWidth : nil,
++                                       lineSpacingRatio: spacingRatio)
+                     .allowsHitTesting(false)
+                     .accessibilityHidden(true)
+             }
+@@ -1445,6 +1459,8 @@ private struct ActiveKaraokeLyricText: View {
+     let words: [LyricWord]
+     let size: CGFloat
+     let weight: Font.Weight
++    var balancedWidth: CGFloat? = nil
++    var lineSpacingRatio: CGFloat = 0
+     @EnvironmentObject private var player: PlayerService
+     @ObservedObject private var cursor = PlayerService.shared.lyricsCursor
+     @ObservedObject private var windowVisibility = MainWindowVisibility.shared
+@@ -1470,7 +1486,9 @@ private struct ActiveKaraokeLyricText: View {
+         KaraokeLyricLine(
+             line: line, words: words, size: size, weight: weight,
+             revision: cursor.seekRevision,
+-            playing: lyricsPresented && player.isPlaying && windowVisibility.isVisible && allowsAnimation
++            playing: lyricsPresented && player.isPlaying && windowVisibility.isVisible && allowsAnimation,
++            balancedWidth: balancedWidth,
++            lineSpacingRatio: lineSpacingRatio
+         )
+         .padding(-8) // Native drawing reserves room for glow and lifted ascenders.
+     }
+diff --git a/Sources/Coda/Features/Shared/ScenePreservingScrollView.swift b/Sources/Coda/Features/Shared/ScenePreservingScrollView.swift
+index 3ae31f3..8d50b77 100644
+--- a/Sources/Coda/Features/Shared/ScenePreservingScrollView.swift
++++ b/Sources/Coda/Features/Shared/ScenePreservingScrollView.swift
+@@ -467,10 +467,22 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
+                                                name: UIApplication.willResignActiveNotification, object: nil)
+         NotificationCenter.default.addObserver(self, selector: #selector(resume),
+                                                name: UIApplication.didBecomeActiveNotification, object: nil)
++        NotificationCenter.default.addObserver(self, selector: #selector(handleProgrammaticJump),
++                                               name: .sceneProgrammaticJump, object: nil)
+     }
+ 
+     deinit {
+         settleWork?.cancel()
++        NotificationCenter.default.removeObserver(self)
++    }
++
++    /// A caller-initiated scrollTo (e.g. "locate current track") must win over
++    /// the saved page-offset restore window instead of being pulled back.
++    @objc private func handleProgrammaticJump() {
++        settleWork?.cancel()
++        restoring = false
++        startsAtTop = false
++        if let scroll = scrollView { offset = recorded(scroll) }
+     }
+ 
+     func configure(store: SceneScrollPositionStore?, page: SceneScrollPositionStore.Page?) {
+@@ -601,3 +613,10 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
+ }
+ 
+ #endif
++
++
++extension Notification.Name {
++    /// Posted right before (and after) programmatic `ScrollViewProxy.scrollTo`
++    /// jumps so `SceneScrollPosition` pauses its restore loop.
++    static let sceneProgrammaticJump = Notification.Name("CodaSceneProgrammaticJump")
++}
+diff --git a/Sources/Coda/Features/Shared/TrackList.swift b/Sources/Coda/Features/Shared/TrackList.swift
+index 1219757..b4be4a4 100644
+--- a/Sources/Coda/Features/Shared/TrackList.swift
++++ b/Sources/Coda/Features/Shared/TrackList.swift
+@@ -1029,6 +1029,7 @@ struct TrackListView: View {
+                 .accessibilityIdentifier("select-download-\(track.id)")
+             } else { row }
+         }
++        .id(rowIDs?[index] ?? String(track.id))
+         .onAppear {
+             if index == tracks.count - 1 { onLastTrackAppear?() }
+         }
