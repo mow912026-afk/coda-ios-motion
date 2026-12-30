@@ -1,0 +1,141 @@
+diff --git a/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift b/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift
+index 73b6c57..17b44f6 100644
+--- a/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift
++++ b/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift
+@@ -6,6 +6,70 @@ import Foundation
+ 
+ enum AMLLLyricsAPI {
+     /// Folders of the database, each named by one platform's song id.
++    /// Candidates strictly from AMLL's Apple Music folder (`am-lyrics/<amID>.ttml`).
++    /// Unlike `candidates(for:)` this never returns `ncm-lyrics` or `qq-lyrics`
++    /// copies, so a "has translation" hit here really is an Apple Music TTML.
++    static func appleMusicCandidates(for track: Track) async throws -> [LyricsCandidate] {
++        try Task.checkCancellation()
++        let index = await AMLLLyricsIndex.shared.entries()
++
++        let neteaseID = track.provider == .netease && track.id > 0 ? String(track.id) : nil
++        let qqMid: String? = {
++            if let mid = track.platformSong?.qq?.mid, !mid.isEmpty { return mid }
++            guard track.provider == .qq, let song = track.platformSong else { return nil }
++            let raw = song.reference.pluginData?["qqMid"]?.string ?? song.platformHandle
++            return raw.isEmpty ? nil : raw
++        }()
++
++        var directIDs: [String] = []
++        var searchedIDs: [String] = []
++        var seenIDs = Set<String>()
++        func append(_ id: String, to list: inout [String]) {
++            guard !id.isEmpty, seenIDs.insert(id).inserted else { return }
++            list.append(id)
++        }
++
++        if let index {
++            for entry in index {
++                let byNCM = neteaseID.map { entry.ncmMusicIDs.contains($0) } ?? false
++                let byQQ = qqMid.map { entry.qqMusicIDs.contains($0) } ?? false
++                guard byNCM || byQQ else { continue }
++                for id in entry.appleMusicIDs { append(id, to: &directIDs) }
++            }
++            let pool = index.filter { !$0.appleMusicIDs.isEmpty }
++            let matches = await AlternativeLyricsAPI.rankedHits(pool, track: track) { entry in
++                (entry.musicNames.first ?? "", entry.artists, entry.album, nil)
++            }
++            for entry in matches.prefix(4) {
++                for id in entry.appleMusicIDs { append(id, to: &searchedIDs) }
++            }
++        }
++
++        var results: [LyricsCandidate] = []
++        func fetch(id: String, matchedByID: Bool) async {
++            guard results.count < 2, let path = Folder.appleMusic.rawValue + "/\(id).ttml",
++                  let ttml = try? await file(path: path),
++                  let found = candidate(ttml: ttml, id: id, track: track, matchedByID: matchedByID)
++            else { return }
++            results.append(found)
++        }
++        for id in directIDs.prefix(4) {
++            try Task.checkCancellation()
++            if results.count >= 2 { break }
++            await fetch(id: id, matchedByID: true)
++            if results.first.map({ LyricTranslationQuality.hasRealTranslation($0.response, track: track) }) == true { break }
++        }
++        if results.first.map({ LyricTranslationQuality.hasRealTranslation($0.response, track: track) }) != true {
++            for id in searchedIDs.prefix(4) {
++                try Task.checkCancellation()
++                if results.count >= 2 { break }
++                await fetch(id: id, matchedByID: false)
++                if results.first.map({ LyricTranslationQuality.hasRealTranslation($0.response, track: track) }) == true { break }
++            }
++        }
++        return results
++    }
++
+     enum Folder: String, CaseIterable {
+         case ncm = "ncm-lyrics", qq = "qq-lyrics", appleMusic = "am-lyrics", spotify = "spotify-lyrics"
+     }
+@@ -194,6 +258,11 @@ struct AMLLLyricsIndexEntry: Hashable, Sendable {
+ 
+     var key: String { ncmMusicIDs.first ?? qqMusicIDs.first ?? appleMusicIDs.first ?? spotifyIDs.first ?? rawLyricFile }
+ 
++    /// Always the Apple Music `am-lyrics` file — never an NCM/QQ folder copy.
++    var appleMusicPath: String? {
++        appleMusicIDs.first.map { "\(AMLLLyricsAPI.Folder.appleMusic.rawValue)/\($0).ttml" }
++    }
++
+     init?(json: [String: Any]) {
+         guard let file = json["rawLyricFile"] as? String, !file.isEmpty,
+               let pairs = json["metadata"] as? [[Any]] else { return nil }
+@@ -237,11 +306,12 @@ actor AMLLLyricsIndex {
+     static let shared = AMLLLyricsIndex()
+ 
+     static let urls = [
+-        "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/metadata/raw-lyrics-index.jsonl",
+         "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/metadata/raw-lyrics-index.jsonl",
++        "https://amlldb.bikonoo.com/metadata/raw-lyrics-index.jsonl",
++        "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/metadata/raw-lyrics-index.jsonl",
+     ]
+     private static let maxAge: TimeInterval = 24 * 3600
+-    private static let retryDelay: TimeInterval = 10 * 60
++    private static let retryDelay: TimeInterval = 60
+ 
+     private var cached: (entries: [AMLLLyricsIndexEntry], date: Date)?
+     private var loading: Task<[AMLLLyricsIndexEntry]?, Never>?
+@@ -288,16 +358,29 @@ actor AMLLLyricsIndex {
+         return entries.isEmpty ? nil : (entries, date)
+     }
+ 
++    /// Download from all mirrors concurrently; first valid parsed index wins.
++    /// (jsDelivr alone can take 90 s on mainland networks; racing avoids the
++    /// old outer timeout cancelling the whole AMLL lookup after jsDelivr.)
+     private static func download() async -> [AMLLLyricsIndexEntry]? {
+-        for link in urls {
+-            guard let url = URL(string: link) else { continue }
+-            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+-            request.httpShouldHandleCookies = false
+-            request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
+-            guard let (data, response) = try? await URLSession.shared.data(for: request),
+-                  let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { continue }
+-            if let entries = await shared.store(String(decoding: data, as: UTF8.self)) { return entries }
++        await withTaskGroup(of: [AMLLLyricsIndexEntry]?.self, returning: [AMLLLyricsIndexEntry]?.self) { group in
++            for link in urls {
++                group.addTask {
++                    guard let url = URL(string: link) else { return nil }
++                    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
++                    request.httpShouldHandleCookies = false
++                    request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
++                    guard let (data, response) = try? await URLSession.shared.data(for: request),
++                          let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
++                          data.count > 1000 else { return nil }
++                    return await AMLLLyricsIndex.shared.store(String(decoding: data, as: UTF8.self))
++                }
++            }
++            var found: [AMLLLyricsIndexEntry]?
++            for await result in group {
++                if let result, !result.isEmpty { found = result; break }
++            }
++            group.cancelAll()
++            return found
+         }
+-        return nil
+     }
+ }
