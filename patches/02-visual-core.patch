@@ -1,0 +1,1139 @@
+diff --git a/Sources/Coda/Core/Player/AutoMix/AutoMixVisualTiming.swift b/Sources/Coda/Core/Player/AutoMix/AutoMixVisualTiming.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..c32846a716ea3964d4487097cb4d2fa68b32799f
+--- /dev/null
++++ b/Sources/Coda/Core/Player/AutoMix/AutoMixVisualTiming.swift
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: GPL-3.0-only
++import Foundation
++
++/// Cross-platform timing for the visual hand-over between two tracks.
++/// Pure Foundation: identical math drives macOS and iOS.
++enum AutoMixVisualTiming {
++    /// Manual Next stays instant-feeling, with only a slight non-harsh soften.
++    /// Visual-only V1: ordinary track switches use the signature ~3s double-exposure dissolve.
++    static let manualCoverDuration: TimeInterval = 3.0
++    static let defaultBackdropDuration: TimeInterval = 0.6
++    /// Backdrop colour transition on non-AutoMix visual switches (~2.1s).
++    static let visualSwitchBackdropDuration: TimeInterval = 2.1
++    /// How long before the expected handoff we pre-commit the CA animation and
++    /// pre-mount the incoming layer (and start its local video playing).
++    static let precommitLeadTime: TimeInterval = 0.9
++    /// Fallback fuse if the target still image has not arrived yet.
++    static let stillWaitFuse: TimeInterval = 0.45
++
++    /// Artwork cross-dissolve measured from Apple Music's hand-off (~3.0s smoothstep).
++    static func coverDissolveDuration(planDuration: TimeInterval) -> TimeInterval {
++        guard planDuration.isFinite, planDuration > 0 else { return manualCoverDuration }
++        return min(3.2, max(2.4, planDuration * 0.23))
++    }
++
++    /// Backdrop tint transition. On Mac the fluid backdrop fills much more of
++    /// the screen than the artwork box, so we slow it slightly to ~2.0–2.4s
++    /// (instead of 1.5s which finished 96% of its colour shift while the cover
++    /// was only 50% revealed, making the colour appear to wash over the cover).
++    static func backdropDissolveDuration(planDuration: TimeInterval) -> TimeInterval {
++        guard planDuration.isFinite, planDuration > 0 else { return defaultBackdropDuration }
++        return min(2.4, max(2.0, planDuration * 0.175))
++    }
++
++    static func smoothstep(_ value: Double) -> Double {
++        let u = min(max(value.isFinite ? value : 0, 0), 1)
++        return u * u * (3 - 2 * u)
++    }
++}
++
++/// Time-based rhythm-narrowing envelope for the fluid background.
++///
++/// Instead of multiplying brightness by a fixed factor (which would dim the
++/// whole screen and read as a "blackout"), the renderer compresses band/pulse
++/// excursions toward their slow moving averages using the gains returned here:
++/// `out = mean + gain * (value - mean)`. Both gains are pure functions of the
++/// monotonic clock, so a late frame simply samples the correct point in time
++/// rather than drifting or freezing.
++enum AutoMixVisualRhythm {
++    struct Release: Equatable {
++        let start: TimeInterval
++        let pulse: Double
++        let breath: Double
++    }
++
++    struct Window: Equatable {
++        let handoffTime: TimeInterval
++        let coverDuration: TimeInterval
++        var release: Release? = nil
++    }
++
++    static let targetPulseGain = 0.2
++    static let targetBreathGain = 0.65
++    static let leadInDuration: TimeInterval = 1.2
++    static let recoveryDuration: TimeInterval = 1.8
++
++    static func scales(now: TimeInterval, window: Window?) -> (pulse: Double, breath: Double) {
++        guard let window else { return (1.0, 1.0) }
++        if let release = window.release {
++            let dt = now - release.start
++            if dt <= 0 { return (release.pulse, release.breath) }
++            if dt >= 0.6 { return (1.0, 1.0) }
++            let u = AutoMixVisualTiming.smoothstep(dt / 0.6)
++            return (release.pulse + (1.0 - release.pulse) * u,
++                    release.breath + (1.0 - release.breath) * u)
++        }
++        let t = now - window.handoffTime
++        if t <= -leadInDuration { return (1.0, 1.0) }
++        if t < 0 {
++            let u = AutoMixVisualTiming.smoothstep((t + leadInDuration) / leadInDuration)
++            return (1.0 - (1.0 - targetPulseGain) * u, 1.0 - (1.0 - targetBreathGain) * u)
++        }
++        let recoverStart = max(1.6, window.coverDuration * 0.8)
++        if t < recoverStart {
++            return (targetPulseGain, targetBreathGain)
++        }
++        let recoveryEnd = recoverStart + recoveryDuration
++        if t < recoveryEnd {
++            let u = AutoMixVisualTiming.smoothstep((t - recoverStart) / recoveryDuration)
++            return (targetPulseGain + (1.0 - targetPulseGain) * u,
++                    targetBreathGain + (1.0 - targetBreathGain) * u)
++        }
++        return (1.0, 1.0)
++    }
++}
++diff --git a/Sources/Coda/Core/Player/AutoMix/AutoMixVisualBridge.swift b/Sources/Coda/Core/Player/AutoMix/AutoMixVisualBridge.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..635cf348f078e2c1cb31bfe6ecb0a15ff845565a
+--- /dev/null
++++ b/Sources/Coda/Core/Player/AutoMix/AutoMixVisualBridge.swift
+@@ -0,0 +1,533 @@
++// SPDX-License-Identifier: GPL-3.0-only
++import AVFoundation
++import Combine
++import CoreGraphics
++import Foundation
++import QuartzCore
++import SwiftUI
++
++/// Coordinates preloading, pre-committed CoreAnimation reveals and background
++/// rhythm narrowing for cross-platform visual hand-over.
++///
++/// Unlike v3.3 (which pushed per-frame SwiftUI opacity from a 16 ms timer), this
++/// bridge only issues coarse commands to a `CoverDissolveHostView`. All actual
++/// interpolation runs inside CoreAnimation on the render server.
++@MainActor
++final class AutoMixVisualBridge: ObservableObject {
++    static let shared = AutoMixVisualBridge()
++
++    private(set) var isEnabled = true
++    private(set) var systemReduceMotion = false
++    private(set) var reduceMotion = false
++    private(set) var motionEnabled: () -> Bool = { true }
++
++    /// Read on-demand by `NowPlayingFluidBackground.prepare` (no @Published).
++    var backdropTransitionDurationSnapshot: TimeInterval = AutoMixVisualTiming.defaultBackdropDuration
++    /// Read per frame by the fluid background renderer (no @Published).
++    var rhythmWindow: AutoMixVisualRhythm.Window?
++
++    private weak var host: CoverDissolveHostView?
++    private weak var player: PlayerService?
++    private var cancellables = Set<AnyCancellable>()
++    private var motionResolver: (@MainActor (Track) async -> URL?)?
++
++    private var stillCGCache: [String: CGImage] = [:]
++    private var stillCacheOrder: [String] = []
++    private var motionURLCache: [String: URL] = [:]
++    private var motionChecked: Set<String> = []
++    private var motionTasks: [String: Task<URL?, Never>] = [:]
++    private var firstFrameCache: [String: CGImage] = [:]
++    private var firstFrameOrder: [String] = []
++
++    private var displayedTrackKey: String?
++    private var latestTracks: [String: Track] = [:]
++
++    private struct MixSession {
++        let id = UUID()
++        let incoming: Track
++        let trackKey: String
++        let planDuration: TimeInterval
++        let expectedHandoff: CFTimeInterval
++        let coverDuration: TimeInterval
++        var incomingStill: CGImage?
++        var incomingMotionURL: URL?
++        var firstFrame: CGImage?
++        var didPrecommit = false
++        var handoffFired = false
++        var task: Task<Void, Never>?
++    }
++    private var mix: MixSession?
++
++    private init() {}
++
++    nonisolated private static func now() -> CFTimeInterval { CACurrentMediaTime() }
++
++    private static func key(for track: Track) -> String {
++        track.platformSong?.identityKey ?? "\(track.provider.rawValue)-\(track.id)"
++    }
++
++    // MARK: - Host registration
++
++    func register(host view: CoverDissolveHostView) {
++        host = view
++        guard !view.hasContent else { return }
++        let track = player?.currentTrack ?? latestTracks.values.first
++        guard let track else { return }
++        let k = Self.key(for: track)
++        displayedTrackKey = k
++        let still = stillCGCache[k]
++        let motion = motionURLCache[k]
++        view.placeInitial(trackKey: k, still: still, motionURL: motion)
++        Task { [weak self, weak view] in
++            guard let self else { return }
++            let s = await self.loadStill(for: track)
++            let m = await self.resolveMotion(for: track)
++            guard let view, self.displayedTrackKey == k else { return }
++            view.revealImmediate(trackKey: k, still: s, motionURL: m, duration: 0.22)
++        }
++    }
++
++    func unregister(host view: CoverDissolveHostView) {
++        if host === view { host = nil }
++    }
++
++    // MARK: - Configuration
++
++    func configure(player: PlayerService,
++                   enabled: Bool,
++                   reduceMotion: Bool,
++                   motionEnabled: @escaping () -> Bool,
++                   motionResolver: @escaping (Track) async -> URL?) {
++        self.isEnabled = enabled
++        self.reduceMotion = reduceMotion
++        self.motionEnabled = motionEnabled
++        self.motionResolver = motionResolver
++        let newReduce = systemReduceMotion || reduceMotion || !enabled
++        self.systemReduceMotion = newReduce
++        if newReduce { rhythmWindow = nil }
++
++        if self.player !== player {
++            self.player = player
++            cancellables.removeAll()
++            player.$currentTrack
++                .receive(on: DispatchQueue.main)
++                .sink { [weak self] track in
++                    Task { @MainActor [weak self] in self?.handleTrackChange(track) }
++                }
++                .store(in: &cancellables)
++        }
++        if let t = player.currentTrack, displayedTrackKey == nil {
++            displayedTrackKey = Self.key(for: t)
++            Task { [weak self] in
++                _ = await self?.loadStill(for: t)
++            }
++        }
++    }
++
++    func seedInitialStill(_ image: PlatformImage?, for track: Track) {
++        let k = Self.key(for: track)
++        latestTracks[k] = track
++        guard let cg = image?.cgImageRef else { return }
++        // Never overwrite a track-exact image fetched by its own album URL
++        // with a possibly stale `artworkStore` image from a previous track.
++        if stillCGCache[k] == nil { storeStill(cg, for: k) }
++    }
++
++    func syncStillFromStore(_ image: PlatformImage?, for track: Track?) {
++        guard let track else { return }
++        guard mix == nil, displayedTrackKey == Self.key(for: track) else { return }
++        let k = Self.key(for: track)
++        guard let cg = image?.cgImageRef else { return }
++        if stillCGCache[k] == nil { storeStill(cg, for: k) }
++    }
++
++    private func storeStill(_ cg: CGImage, for key: String) {
++        if stillCGCache[key] == nil { stillCacheOrder.append(key) }
++        stillCGCache[key] = cg
++        while stillCacheOrder.count > 10 {
++            let oldest = stillCacheOrder.removeFirst()
++            if oldest != displayedTrackKey, mix?.trackKey != oldest {
++                stillCGCache.removeValue(forKey: oldest)
++            }
++        }
++    }
++
++    func updateCurrentMotion(_ cover: MotionCover?, for track: Track?) {
++        guard motionEnabled(), !systemReduceMotion, let cover, let track else { return }
++        let k = Self.key(for: track)
++        motionURLCache[k] = cover.url
++        motionChecked.insert(k)
++        host?.attachMotionOnly(trackKey: k, url: cover.url)
++        cacheFirstFrameIfNeeded(url: cover.url, trackKey: k)
++    }
++
++    // MARK: - Preloading
++
++    private func loadStill(for track: Track) async -> CGImage? {
++        let k = Self.key(for: track)
++        if let cached = stillCGCache[k] { return cached }
++        guard let pic = track.album.picUrl, let url = pic.resizedImageURL(1536) else { return nil }
++        let image = await ImageCache.shared.image(for: url)
++        guard let cg = image?.cgImageRef else { return nil }
++        storeStill(cg, for: k)
++        return cg
++    }
++
++    private func resolveMotion(for track: Track) async -> URL? {
++        guard motionEnabled(), !systemReduceMotion else { return nil }
++        let k = Self.key(for: track)
++        if let cached = motionURLCache[k] { return cached }
++        if motionChecked.contains(k) { return nil }
++        if let running = motionTasks[k] { return await running.value }
++        let resolver = motionResolver
++        let task = Task<URL?, Never> {
++            if let resolver {
++                return await resolver(track)
++            } else {
++                return await MotionCoverStore.shared.video(for: track)
++            }
++        }
++        motionTasks[k] = task
++        let url = await task.value
++        motionTasks[k] = nil
++        motionChecked.insert(k)
++        if let url {
++            motionURLCache[k] = url
++            cacheFirstFrameIfNeeded(url: url, trackKey: k)
++        }
++        return url
++    }
++
++    private func cacheFirstFrameIfNeeded(url: URL, trackKey: String) {
++        let fileKey = url.path
++        guard firstFrameCache[fileKey] == nil else { return }
++        Task { [weak self] in
++            let frame = await Self.extractFirstFrame(from: url)
++            await MainActor.run { [weak self] in
++                guard let self, let frame else { return }
++                if self.firstFrameCache[fileKey] == nil { self.firstFrameOrder.append(fileKey) }
++                self.firstFrameCache[fileKey] = frame
++                while self.firstFrameOrder.count > 8 {
++                    let oldest = self.firstFrameOrder.removeFirst()
++                    self.firstFrameCache.removeValue(forKey: oldest)
++                }
++            }
++        }
++    }
++
++    private static func extractFirstFrame(from url: URL) async -> CGImage? {
++        await Task.detached(priority: .utility) { () -> CGImage? in
++            let asset = AVURLAsset(url: url)
++            let generator = AVAssetImageGenerator(asset: asset)
++            generator.appliesPreferredTrackTransform = true
++            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.05, preferredTimescale: 600)
++            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
++            let time = CMTime(seconds: 0.05, preferredTimescale: 600)
++            return try? generator.copyCGImage(at: time, actualTime: nil)
++        }.value
++    }
++
++    func preloadUpcoming(_ track: Track?) {
++        guard let track, isEnabled, !systemReduceMotion else { return }
++        Task { [weak self] in
++            guard let self else { return }
++            _ = await self.loadStill(for: track)
++            _ = await self.resolveMotion(for: track)
++        }
++        prewarmLyrics(for: track)
++    }
++
++    #if os(macOS)
++    private var lyricsPrewarmed: Set<Int> = []
++    #endif
++
++    /// Silently pre-fetches lyrics into the app's own on-disk lyric cache
++    /// (OfflineMetadataStore) ahead of the handoff. PlayerService's normal
++    /// loadLyrics then hits the fresh stored entry in a few milliseconds,
++    /// avoiding a cold network fetch + lyric re-layout right at handoff.
++    private func prewarmLyrics(for track: Track) {
++        #if os(macOS)
++        guard isEnabled, !systemReduceMotion else { return }
++        let trackID = track.id
++        guard !lyricsPrewarmed.contains(trackID) else { return }
++        lyricsPrewarmed.insert(trackID)
++        if lyricsPrewarmed.count > 24, let first = lyricsPrewarmed.first {
++            lyricsPrewarmed.remove(first)
++        }
++        let source = LyricsSource.saved(for: trackID)
++        let scope = DownloadManager.scope
++        let activeProviders = LyricsSource.activeProviders
++        Task.detached(priority: .utility) {
++            if let stored = await OfflineMetadataStore.shared.lyrics(trackID: trackID, scope: scope),
++               stored.requested == source.rawValue,
++               stored.isFresh(activeProviders: activeProviders) {
++                return
++            }
++            let checks = LyricsSourceChecks()
++            do {
++                let selection = try await AlternativeLyricsAPI.resolve(
++                    track: track,
++                    source: source,
++                    onUpdate: { _ in },
++                    onChecked: { checked, hasLyrics in
++                        await checks.record(checked, hasLyrics)
++                    }
++                )
++                let entry = OfflineLyrics(requested: source, selection: selection,
++                                          checks: await checks.values,
++                                          activeProviders: activeProviders)
++                try? await OfflineMetadataStore.shared.saveLyrics(entry, trackID: trackID, scope: scope)
++            } catch {
++                // Silent: normal handoff loadLyrics handles network/miss as usual.
++            }
++        }
++    #endif
++    }
++
++    // MARK: - AutoMix lifecycle (called by PlayerService)
++
++    func beginMix(outgoing: Track?, incoming: Track, planDuration: TimeInterval) {
++        guard isEnabled, !systemReduceMotion else { return }
++        // Cancel any prior unfinished mix session (rare).
++        mix?.task?.cancel()
++        let k = Self.key(for: incoming)
++        let duration = AutoMixVisualTiming.coverDissolveDuration(planDuration: planDuration)
++        let handoff = Self.now() + 0.5 * planDuration
++        var session = MixSession(
++            incoming: incoming,
++            trackKey: k,
++            planDuration: planDuration,
++            expectedHandoff: handoff,
++            coverDuration: duration,
++            incomingStill: stillCGCache[k],
++            incomingMotionURL: motionURLCache[k]
++        )
++        latestTracks[k] = incoming
++        prewarmLyrics(for: incoming)
++        backdropTransitionDurationSnapshot = AutoMixVisualTiming.backdropDissolveDuration(planDuration: planDuration)
++        rhythmWindow = AutoMixVisualRhythm.Window(handoffTime: handoff, coverDuration: duration)
++
++        // Mount an invisible prepared layer immediately with whatever still we
++        // already have (or load it in ~0.1s), then upgrade with motion URL as
++        // soon as the resolver returns.
++        Task { [weak self] in
++            guard let self else { return }
++            if let cached = stillCGCache[k] {
++                self.host?.prepareIncoming(trackKey: k, still: cached, motionURL: self.motionURLCache[k])
++            } else {
++                let s = await self.loadStill(for: incoming)
++                if self.mix?.id == session.id { self.mix?.incomingStill = s }
++                self.host?.prepareIncoming(trackKey: k, still: s, motionURL: self.motionURLCache[k])
++            }
++            // Concurrency: fetch motion cover without delaying static precommit.
++            if let m = await self.resolveMotion(for: incoming) {
++                guard var cur = self.mix, cur.id == session.id else { return }
++                cur.incomingMotionURL = m
++                self.mix = cur
++                self.host?.prepareIncoming(trackKey: k, still: cur.incomingStill ?? self.stillCGCache[k], motionURL: m)
++            }
++        }
++
++        let sessionID = session.id
++        session.task = Task { [weak self] in
++            guard let self else { return }
++            let delay = max(0.05, handoff - AutoMixVisualTiming.precommitLeadTime - Self.now())
++            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
++            guard !Task.isCancelled else { return }
++            await MainActor.run {
++                guard let cur = self.mix, cur.id == sessionID, !cur.handoffFired, !cur.didPrecommit else { return }
++                // Pull in whatever finished preloading since beginMix.
++                let still = self.mix?.incomingStill ?? self.stillCGCache[k]
++                let motion = self.mix?.incomingMotionURL ?? self.motionURLCache[k]
++                self.host?.commitReveal(trackKey: k, still: still, motionURL: motion,
++                                        duration: cur.coverDuration, startTime: cur.expectedHandoff)
++                self.mix?.didPrecommit = true
++                let logMsg = "automix v34 visual precommit track=\(incoming.id) dur=\(String(format: "%.2f", cur.coverDuration)) lead=\(String(format: "%.2f", cur.expectedHandoff - Self.now())) motionReady=\(motion != nil)"
++                PlaybackDiagnostics.note(logMsg)
++            }
++        }
++        mix = session
++        PlaybackDiagnostics.note("automix v34 visual begin incoming=\(incoming.id) plan=\(String(format: "%.2f", planDuration)) cover=\(String(format: "%.2f", duration)) backdrop=\(String(format: "%.2f", backdropTransitionDurationSnapshot))")
++    }
++
++    func endMix() {
++        guard let session = mix else {
++            releaseRhythmWindowIfNeeded()
++            return
++        }
++        session.task?.cancel()
++        mix = nil
++        if !session.handoffFired {
++            backdropTransitionDurationSnapshot = AutoMixVisualTiming.defaultBackdropDuration
++            // Cancelled before handoff (seek, manual interrupt). Smoothly release
++            // rhythm narrowing and fade out any not-yet-revealed precommit layer.
++            releaseRhythmWindowIfNeeded()
++            host?.cancelPendingReveal(keepingCurrentTrackKey: displayedTrackKey)
++            PlaybackDiagnostics.note("automix v34 visual mix cancelled before handoff track=\(session.incoming.id)")
++        } else {
++            // Handoff already happened; keep rhythmWindow alive so its timed
++            // recovery envelope brings gains back to 1.0 without a jump.
++            releaseRhythmWindowIfNeeded(onlyCompleted: true)
++        }
++    }
++
++    private func releaseRhythmWindowIfNeeded(onlyCompleted: Bool = false) {
++        guard let win = rhythmWindow else { return }
++        let t = Self.now()
++        if let release = win.release {
++            if t - release.start >= 0.6 { rhythmWindow = nil }
++            return
++        }
++        if onlyCompleted {
++            // Normal timed recovery handles it; clear once past completion.
++            let recoverEnd = win.handoffTime + max(1.6, win.coverDuration * 0.8) + AutoMixVisualRhythm.recoveryDuration
++            if t >= recoverEnd { rhythmWindow = nil }
++            return
++        }
++        // Cancelled early: ramp current gains smoothly back to 1 over 0.6s.
++        let current = AutoMixVisualRhythm.scales(now: t, window: win)
++        rhythmWindow = AutoMixVisualRhythm.Window(
++            handoffTime: win.handoffTime,
++            coverDuration: win.coverDuration,
++            release: AutoMixVisualRhythm.Release(start: t, pulse: current.pulse, breath: current.breath)
++        )
++        Task { [weak self] in
++            try? await Task.sleep(nanoseconds: 650_000_000)
++            guard let self, let win = self.rhythmWindow, win.release != nil else { return }
++            let now = Self.now()
++            if let r = win.release, now - r.start >= 0.6 { self.rhythmWindow = nil }
++        }
++    }
++
++    // MARK: - Track change
++
++    private func handleTrackChange(_ track: Track?) {
++        guard let track else {
++            displayedTrackKey = nil
++            return
++        }
++        let k = Self.key(for: track)
++        latestTracks[k] = track
++        guard isEnabled, !systemReduceMotion else {
++            mix?.task?.cancel()
++            mix = nil
++            displayedTrackKey = k
++            Task { [weak self] in
++                guard let self else { return }
++                let s = await self.loadStill(for: track)
++                guard self.displayedTrackKey == k else { return }
++                self.host?.placeInitial(trackKey: k, still: s, motionURL: nil)
++            }
++            return
++        }
++
++        let activeMix = mix
++        let isMixHandoff = (activeMix?.trackKey == k && activeMix?.handoffFired == false)
++
++        if isMixHandoff, let session = activeMix {
++            mix = nil
++            displayedTrackKey = k
++            // Keep rhythmWindow timed to the actual handoff instant.
++            if var win = rhythmWindow {
++                let scalesNow = AutoMixVisualRhythm.scales(now: Self.now(), window: win)
++                if scalesNow.pulse < 0.999 {
++                    win = AutoMixVisualRhythm.Window(handoffTime: Self.now(), coverDuration: session.coverDuration)
++                    rhythmWindow = win
++                }
++            }
++            let hostAlreadyRevealing = host?.hasActiveReveal(for: k) ?? false
++            let still = session.incomingStill ?? stillCGCache[k]
++            let motion = session.incomingMotionURL ?? motionURLCache[k]
++            if !hostAlreadyRevealing {
++                host?.revealImmediate(trackKey: k, still: still, motionURL: motion, duration: session.coverDuration)
++            } else {
++                host?.prepareIncomingMotionOnly(trackKey: k, url: motion)
++            }
++            // Background rhythm recovery is time-driven; clear session cleanup.
++            Task { [weak self] in
++                guard let self else { return }
++                if still == nil {
++                    let s = await self.loadStill(for: track)
++                    if let s { self.host?.updateStillOnly(trackKey: k, still: s) }
++                }
++                if motion == nil {
++                    let m = await self.resolveMotion(for: track)
++                    if let m {
++                        self.host?.attachMotionOnly(trackKey: k, url: m)
++                    }
++                }
++            }
++            PlaybackDiagnostics.note("automix v34 visual handoff track=\(track.id) precommitted=\(hostAlreadyRevealing) motionPreloaded=\(motion != nil)")
++            return
++        }
++
++        // Manual Next, natural track end, queue selection, etc.
++        if let session = mix {
++            session.task?.cancel()
++            mix = nil
++        }
++        // Visual-only V1 switch: smooth 2.1s backdrop transition alongside the ~3s
++        // cover dissolve; rhythm window starts only on the non-initial reveal.
++        backdropTransitionDurationSnapshot = AutoMixVisualTiming.visualSwitchBackdropDuration
++        rhythmWindow = nil
++
++        let isInitial = displayedTrackKey == nil
++        displayedTrackKey = k
++
++        if isInitial {
++            let still = stillCGCache[k]
++            let motion = motionURLCache[k]
++            if still != nil || motion != nil {
++                host?.placeInitial(trackKey: k, still: still, motionURL: motion)
++            }
++            Task { [weak self] in
++                guard let self else { return }
++                let s = await self.loadStill(for: track)
++                let m = await self.resolveMotion(for: track)
++                guard self.displayedTrackKey == k else { return }
++                if still == nil, let s {
++                    self.host?.updateStillOnly(trackKey: k, still: s)
++                }
++                if let m { self.host?.attachMotionOnly(trackKey: k, url: m) }
++            }
++            return
++        }
++
++        // Visual-only V1 switch: ~3s pure double-exposure reveal on the render server.
++        startManualRhythmWindow()
++        let still = stillCGCache[k]
++        let motion = motionURLCache[k]
++        host?.revealImmediate(trackKey: k, still: still, motionURL: motion, duration: AutoMixVisualTiming.manualCoverDuration)
++        PlaybackDiagnostics.note("automix v34 visual manual reveal track=\(track.id) cachedStill=\(still != nil) motionCached=\(motion != nil)")
++
++        Task { [weak self] in
++            guard let self else { return }
++            if still == nil {
++                let s = await self.loadStill(for: track)
++                if let s { self.host?.updateStillOnly(trackKey: k, still: s) }
++            }
++            if motion == nil {
++                let m = await self.resolveMotion(for: track)
++                if let m { self.host?.attachMotionOnly(trackKey: k, url: m) }
++            }
++        }
++    }
++
++    private var manualRhythmGeneration = 0
++
++    /// Time-driven rhythm-narrowing bell for non-AutoMix track switches. Uses
++    /// `leadInDuration` ramp from now so pulse/breath gains never snap at t=0.
++    private func startManualRhythmWindow() {
++        manualRhythmGeneration += 1
++        let gen = manualRhythmGeneration
++        let lead = AutoMixVisualRhythm.leadInDuration
++        let dur = AutoMixVisualTiming.manualCoverDuration
++        rhythmWindow = AutoMixVisualRhythm.Window(handoffTime: Self.now() + lead, coverDuration: dur)
++        let total = lead + max(1.6, dur * 0.8) + AutoMixVisualRhythm.recoveryDuration + 0.2
++        Task { @MainActor [weak self] in
++            try? await Task.sleep(nanoseconds: UInt64(total * 1_000_000_000))
++            guard let self, self.manualRhythmGeneration == gen else { return }
++            self.rhythmWindow = nil
++        }
++    }
++}
++diff --git a/Sources/Coda/Features/Player/CoverDissolveHostView.swift b/Sources/Coda/Features/Player/CoverDissolveHostView.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbac352a1e714667055a9aea4dcdaecad3bc1f78
+--- /dev/null
++++ b/Sources/Coda/Features/Player/CoverDissolveHostView.swift
+@@ -0,0 +1,494 @@
++// SPDX-License-Identifier: GPL-3.0-only
++import AVFoundation
++import CoreGraphics
++import QuartzCore
++import SwiftUI
++
++/// A stack of native CoreAnimation layers for artwork reveal.
++///
++/// Why native layers instead of a SwiftUI ZStack:
++/// 1. Group opacity: each `slot.layer` has `allowsGroupOpacity = true` and its
++///    sublayers (still + AVPlayerLayer) are opaque inside that group. The outer
++///    stack only animates `slot.layer.opacity`, so the composite is strictly
++///    `(1 - w) * Old + w * New` — never `(1 - w)^2`.
++/// 2. Off-main-thread interpolation: model `opacity` is set to its final value
++///    (`1`) inside the same disabled-actions transaction that adds a CA
++///    animation on a smoothstep curve. The render server interpolates even if
++///    the main thread stalls, and can start at a future `beginTime` (precommit).
++/// 3. Layer stack instead of two fixed slots: rapid next / mid-reveal track
++///    switches freeze the current presentation values and stack the new layer
++///    on top; once the new layer reaches 1 (fully opaque) every layer beneath
++///    it is torn down.
++final class CoverDissolveHostView: PlatformView {
++    static let revealKey = "coda.reveal"
++
++    private final class Slot {
++        let root = CALayer()
++        let still = CALayer()
++        let trackKey: String
++        var motionURL: URL?
++        private(set) var player: AVQueuePlayer?
++        private var looper: AVPlayerLooper?
++        private var playerLayer: AVPlayerLayer?
++        private var readyObserver: NSKeyValueObservation?
++        private var motionShown = false
++        var hostPlaying = true
++
++        init(trackKey: String) {
++            self.trackKey = trackKey
++            root.masksToBounds = true
++            root.allowsGroupOpacity = true
++            root.backgroundColor = nil
++            still.contentsGravity = .resizeAspectFill
++            still.masksToBounds = true
++            still.backgroundColor = nil
++            still.opacity = 1
++            root.addSublayer(still)
++        }
++
++        func layout(to bounds: CGRect, scale: CGFloat) {
++            CATransaction.begin()
++            CATransaction.setDisableActions(true)
++            root.frame = bounds
++            still.frame = bounds
++            still.contentsScale = scale
++            playerLayer?.frame = bounds
++            CATransaction.commit()
++        }
++
++        func setStill(_ image: CGImage?) {
++            guard let image else { return }
++            CATransaction.begin()
++            CATransaction.setDisableActions(true)
++            still.contents = image
++            CATransaction.commit()
++        }
++
++        func attachMotion(url: URL) {
++            if motionURL == url, playerLayer != nil { return }
++            clearMotion()
++            motionURL = url
++            let item = AVPlayerItem(url: url)
++            let player = AVQueuePlayer()
++            player.isMuted = true
++            player.allowsExternalPlayback = false
++            player.preventsDisplaySleepDuringVideoPlayback = false
++            let looper = AVPlayerLooper(player: player, templateItem: item)
++            let pl = AVPlayerLayer(player: player)
++            pl.videoGravity = .resizeAspectFill
++            pl.backgroundColor = nil
++            pl.frame = root.bounds
++            pl.opacity = 0
++            CATransaction.begin()
++            CATransaction.setDisableActions(true)
++            root.addSublayer(pl)
++            CATransaction.commit()
++            self.player = player
++            self.looper = looper
++            self.playerLayer = pl
++
++            readyObserver = pl.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self, weak pl] layer, _ in
++                guard layer.isReadyForDisplay, let pl else { return }
++                DispatchQueue.main.async { [weak self, weak pl] in
++                    guard let self, let pl, self.playerLayer === pl, !self.motionShown else { return }
++                    self.motionShown = true
++                    CATransaction.begin()
++                    CATransaction.setDisableActions(true)
++                    pl.opacity = 1
++                    if self.hostPlaying { self.player?.play() } else { self.player?.pause() }
++                    CATransaction.commit()
++                    // Cross-dissolve video in over the still (usually the first
++                    // frame extracted from this very video). Uses CA so it is
++                    // interpolated on the render server, never via timers.
++                    let fade = CABasicAnimation(keyPath: "opacity")
++                    fade.fromValue = 0
++                    fade.toValue = 1
++                    fade.duration = 0.22
++                    fade.timingFunction = CAMediaTimingFunction(controlPoints: 1.0 / 3, 0, 2.0 / 3, 1)
++                    pl.add(fade, forKey: "slotMotionIn")
++                }
++            }
++            player.play()
++            if !hostPlaying { player.pause() }
++        }
++
++        func setPlaying(_ playing: Bool) {
++            hostPlaying = playing
++            if playing { player?.play() } else { player?.pause() }
++        }
++
++        func tearDown() {
++            readyObserver?.invalidate()
++            readyObserver = nil
++            looper?.disableLooping()
++            looper = nil
++            player?.pause()
++            player?.removeAllItems()
++            playerLayer?.player = nil
++            CATransaction.begin()
++            CATransaction.setDisableActions(true)
++            root.removeAllAnimations()
++            root.removeFromSuperlayer()
++            CATransaction.commit()
++            playerLayer = nil
++            player = nil
++        }
++
++        private func clearMotion() {
++            readyObserver?.invalidate()
++            readyObserver = nil
++            looper?.disableLooping()
++            looper = nil
++            player?.pause()
++            player?.removeAllItems()
++            playerLayer?.player = nil
++            CATransaction.begin()
++            CATransaction.setDisableActions(true)
++            playerLayer?.removeFromSuperlayer()
++            CATransaction.commit()
++            playerLayer = nil
++            player = nil
++            motionURL = nil
++            motionShown = false
++        }
++    }
++
++    private var stack: [Slot] = []
++    private var generation = 0
++    private var isPlaying = true
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        #if os(macOS)
++        let rootLayer = CALayer()
++        rootLayer.masksToBounds = true
++        rootLayer.backgroundColor = nil
++        layer = rootLayer
++        wantsLayer = true
++        #else
++        layer.masksToBounds = true
++        layer.backgroundColor = nil
++        isUserInteractionEnabled = false
++        #endif
++    }
++
++    @available(*, unavailable)
++    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
++
++    deinit { teardownAll() }
++
++    /// Optional-typed view of the backing CALayer on both NSView (`CALayer?`) and
++    /// UIView (`CALayer` non-optional), so `guard let` / `?.` compile on both.
++    private var backingLayer: CALayer? { self.layer }
++
++    private var contentsScaleFactor: CGFloat {
++        #if os(macOS)
++        window?.backingScaleFactor ?? 2.0
++        #else
++        window?.screen.scale ?? 2.0
++        #endif
++    }
++
++    #if os(macOS)
++    override func layout() {
++        super.layout()
++        syncFrames()
++    }
++    #endif
++
++    #if !os(macOS)
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        syncFrames()
++    }
++    #endif
++
++    func syncFrames() {
++        guard let layer = backingLayer else { return }
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        layer.frame = layer.superlayer?.bounds ?? layer.bounds
++        CATransaction.commit()
++        layer.layoutIfNeeded()
++        let b = layer.bounds
++        let scale = contentsScaleFactor
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        for s in stack { s.layout(to: b, scale: scale) }
++        CATransaction.commit()
++    }
++
++    var hasContent: Bool { !stack.isEmpty }
++
++    func updateStillOnly(trackKey: String, still: CGImage) {
++        for slot in stack where slot.trackKey == trackKey {
++            slot.setStill(still)
++        }
++    }
++
++    func prepareIncomingMotionOnly(trackKey: String, url: URL?) {
++        guard let url else { return }
++        attachMotionOnly(trackKey: trackKey, url: url)
++    }
++
++    func hasActiveReveal(for trackKey: String) -> Bool {
++        stack.contains { $0.trackKey == trackKey && $0.root.animation(forKey: Self.revealKey) != nil }
++    }
++
++    func attachMotionOnly(trackKey: String, url: URL) {
++        for slot in stack where slot.trackKey == trackKey {
++            slot.attachMotion(url: url)
++        }
++    }
++
++    func setPlaying(_ playing: Bool) {
++        guard isPlaying != playing else { return }
++        isPlaying = playing
++        for s in stack { s.setPlaying(playing) }
++    }
++
++    func teardownAll() {
++        generation += 1
++        for s in stack { s.tearDown() }
++        stack.removeAll()
++    }
++
++    private func makeSlot(trackKey: String, still: CGImage?, motionURL: URL?, opacity: Float) -> Slot {
++        let slot = Slot(trackKey: trackKey)
++        slot.hostPlaying = isPlaying
++        slot.layout(to: backingLayer?.bounds ?? .zero, scale: contentsScaleFactor)
++        slot.setStill(still)
++        if let motionURL { slot.attachMotion(url: motionURL) }
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        slot.root.opacity = opacity
++        backingLayer?.addSublayer(slot.root)
++        CATransaction.commit()
++        return slot
++    }
++
++    private func moveToTop(_ slot: Slot) {
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        backingLayer?.addSublayer(slot.root) // moves existing sublayer to the front
++        CATransaction.commit()
++        stack.removeAll { $0 === slot }
++        stack.append(slot)
++    }
++
++    /// Freeze a layer's in-flight reveal at its current rendered value.
++    /// Uses `presentation()?.opacity ?? 0` (NOT `layer.opacity` which already
++    /// holds the target 1) so freezing never jumps to the end.
++    private func freeze(_ slot: Slot) {
++        guard slot.root.animation(forKey: Self.revealKey) != nil else { return }
++        let current = Float(slot.root.presentation()?.opacity ?? 0)
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        slot.root.opacity = current
++        slot.root.removeAnimation(forKey: Self.revealKey)
++        CATransaction.commit()
++    }
++
++    private func removeSlot(_ slot: Slot) {
++        stack.removeAll { $0 === slot }
++        slot.tearDown()
++    }
++
++    private func scheduleCleanup(except keep: Slot, generation gen: Int) {
++        CATransaction.setCompletionBlock { [weak self, weak keep] in
++            DispatchQueue.main.async { [weak self, weak keep] in
++                guard let self, let keep, self.generation == gen,
++                      self.stack.contains(where: { $0 === keep }) else { return }
++                let obsolete = self.stack.filter { $0 !== keep }
++                for s in obsolete { self.removeSlot(s) }
++                self.stack = [keep]
++            }
++        }
++    }
++
++    private func makeRevealAnimation(duration: TimeInterval, from: Float, to: Float) -> CABasicAnimation {
++        let a = CABasicAnimation(keyPath: "opacity")
++        a.fromValue = from
++        a.toValue = to
++        a.duration = max(0.05, duration)
++        a.timingFunction = CAMediaTimingFunction(controlPoints: 1.0 / 3, 0, 2.0 / 3, 1)
++        return a
++    }
++
++    func placeInitial(trackKey: String, still: CGImage?, motionURL: URL?) {
++        teardownAll()
++        let slot = makeSlot(trackKey: trackKey, still: still, motionURL: motionURL, opacity: 1)
++        stack = [slot]
++        syncFrames()
++    }
++
++    /// Pre-mount an incoming track's layer at model opacity 0 (invisible) so its
++    /// local video decodes and starts playing well before the reveal begins.
++    func prepareIncoming(trackKey: String, still: CGImage?, motionURL: URL?) {
++        // Reuse ANY existing slot for this track — even one already mid-reveal.
++        // If motion finishes resolving after precommit, hot-attach the player
++        // inside that live slot (it fades in locally when ready) instead of
++        // creating an extra opacity=0 orphan layer above it.
++        if let existing = stack.first(where: { $0.trackKey == trackKey }) {
++            if let still { existing.setStill(still) }
++            if let motionURL { existing.attachMotion(url: motionURL) }
++            return
++        }
++        let slot = makeSlot(trackKey: trackKey, still: still, motionURL: motionURL, opacity: 0)
++        stack.append(slot)
++    }
++
++    /// Pre-committed CA reveal: model opacity becomes 1 NOW; animation starts at
++    /// `startTime` (media clock) with `.backwards` fill keeping it at 0 until then.
++    func commitReveal(trackKey: String, still: CGImage?, motionURL: URL?, duration: TimeInterval, startTime: CFTimeInterval) {
++        if let existing = stack.first(where: { $0.trackKey == trackKey && $0.root.animation(forKey: Self.revealKey) != nil }) {
++            if let still { existing.setStill(still) }
++            if let motionURL { existing.attachMotion(url: motionURL) }
++            return
++        }
++        let slot: Slot
++        if let pre = stack.first(where: { $0.trackKey == trackKey }) {
++            slot = pre
++            if let still { slot.setStill(still) }
++            if let motionURL { slot.attachMotion(url: motionURL) }
++        } else {
++            slot = makeSlot(trackKey: trackKey, still: still, motionURL: motionURL, opacity: 0)
++        }
++        generation += 1
++        let gen = generation
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        for s in stack where s !== slot { freeze(s) }
++        // Drop redundant fully transparent prepared layers under the stack
++        let invisible = stack.filter { $0 !== slot && $0.root.opacity < 0.001 }
++        for s in invisible { removeSlot(s) }
++        slot.layout(to: backingLayer?.bounds ?? .zero, scale: contentsScaleFactor)
++        backingLayer?.addSublayer(slot.root)
++        CATransaction.setCompletionBlock { [weak self, weak slot] in
++            DispatchQueue.main.async { [weak self, weak slot] in
++                guard let self, let slot, self.generation == gen,
++                      self.stack.contains(where: { $0 === slot }) else { return }
++                let obsolete = self.stack.filter { $0 !== slot }
++                for s in obsolete { self.removeSlot(s) }
++                self.stack = [slot]
++            }
++        }
++        // Model value to final opacity FIRST, then add the animation.
++        slot.root.opacity = 1
++        let a = makeRevealAnimation(duration: duration, from: 0, to: 1)
++        let localBegin = slot.root.convertTime(startTime, from: nil)
++        a.beginTime = localBegin
++        a.fillMode = .backwards
++        slot.root.add(a, forKey: Self.revealKey)
++        CATransaction.commit()
++        stack.removeAll { $0 === slot }
++        stack.append(slot)
++    }
++
++    /// Immediate CA reveal (manual Next = 0.38s, or handoff fallback).
++    func revealImmediate(trackKey: String, still: CGImage?, motionURL: URL?, duration: TimeInterval) {
++        if let top = stack.last, top.trackKey == trackKey {
++            // Already showing (or revealing) this track.
++            if let still { top.setStill(still) }
++            if let motionURL { top.attachMotion(url: motionURL) }
++            return
++        }
++        let slot: Slot
++        if let pre = stack.first(where: { $0.trackKey == trackKey }) {
++            slot = pre
++            if let still { slot.setStill(still) }
++            if let motionURL { slot.attachMotion(url: motionURL) }
++        } else {
++            slot = makeSlot(trackKey: trackKey, still: still, motionURL: motionURL, opacity: 0)
++        }
++        generation += 1
++        let gen = generation
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        for s in stack where s !== slot { freeze(s) }
++        slot.layout(to: backingLayer?.bounds ?? .zero, scale: contentsScaleFactor)
++        backingLayer?.addSublayer(slot.root)
++        CATransaction.setCompletionBlock { [weak self, weak slot] in
++            DispatchQueue.main.async { [weak self, weak slot] in
++                guard let self, let slot, self.generation == gen,
++                      self.stack.contains(where: { $0 === slot }) else { return }
++                let obsolete = self.stack.filter { $0 !== slot }
++                for s in obsolete { self.removeSlot(s) }
++                self.stack = [slot]
++            }
++        }
++        slot.root.opacity = 1
++        let a = makeRevealAnimation(duration: duration, from: 0, to: 1)
++        slot.root.add(a, forKey: Self.revealKey)
++        CATransaction.commit()
++        stack.removeAll { $0 === slot }
++        stack.append(slot)
++    }
++
++    /// Called when a mix is cancelled without an immediate track change (e.g.
++    /// seek). Any not-yet-fully-revealed top layers fade back out (0.28s) so the
++    /// still-current track underneath stays visible instead of flashing.
++    func cancelPendingReveal(keepingCurrentTrackKey currentKey: String?) {
++        guard !stack.isEmpty else { return }
++        let keepIndex: Int
++        if let currentKey, let idx = stack.lastIndex(where: { $0.trackKey == currentKey }) {
++            keepIndex = idx
++        } else {
++            keepIndex = 0
++        }
++        let obsolete = Array(stack[(keepIndex + 1)...])
++        guard !obsolete.isEmpty else { return }
++        generation += 1
++        let gen = generation
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        for s in obsolete { freeze(s) }
++        CATransaction.setCompletionBlock { [weak self] in
++            DispatchQueue.main.async { [weak self] in
++                guard let self, self.generation == gen else { return }
++                for s in obsolete { self.removeSlot(s) }
++            }
++        }
++        for s in obsolete {
++            let from = Float(s.root.presentation()?.opacity ?? 0)
++            s.root.opacity = 0
++            s.root.add(makeRevealAnimation(duration: 0.28, from: from, to: 0), forKey: Self.revealKey)
++        }
++        CATransaction.commit()
++    }
++}
++
++// MARK: - SwiftUI bridge (never applies .opacity / .id / .transition)
++
++struct CoverDissolveRepresentable: PlatformViewRepresentable {
++    var playing: Bool
++
++    private func makeHost() -> CoverDissolveHostView {
++        let host = CoverDissolveHostView(frame: .zero)
++        host.setPlaying(playing)
++        AutoMixVisualBridge.shared.register(host: host)
++        return host
++    }
++
++    private func updateHost(_ host: CoverDissolveHostView) {
++        host.setPlaying(playing)
++        host.syncFrames()
++        AutoMixVisualBridge.shared.register(host: host)
++    }
++
++    #if os(macOS)
++    func makeNSView(context: Context) -> CoverDissolveHostView { makeHost() }
++    func updateNSView(_ nsView: CoverDissolveHostView, context: Context) { updateHost(nsView) }
++    static func dismantleNSView(_ nsView: CoverDissolveHostView, coordinator: ()) {
++        AutoMixVisualBridge.shared.unregister(host: nsView)
++        nsView.teardownAll()
++    }
++    #else
++    func makeUIView(context: Context) -> CoverDissolveHostView { makeHost() }
++    func updateUIView(_ uiView: CoverDissolveHostView, context: Context) { updateHost(uiView) }
++    static func dismantleUIView(_ uiView: CoverDissolveHostView, coordinator: ()) {
++        AutoMixVisualBridge.shared.unregister(host: uiView)
++        uiView.teardownAll()
++    }
++    #endif
++}
