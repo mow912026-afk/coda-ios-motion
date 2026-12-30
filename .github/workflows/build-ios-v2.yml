@@ -1,0 +1,133 @@
+name: build-ios-v2
+on:
+  push:
+    branches:
+      - ios-v1-build
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ios-v2
+  cancel-in-progress: false
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+  UPSTREAM_SHA: 1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c
+  RELEASE_TAG: ios-v2-dev
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@v4
+
+      - name: Verify Xcode 26.3 toolchain
+        run: |
+          xcodebuild -version
+          ls -d /Applications/Xcode_26.3.app/Contents/Developer
+
+      - name: Report started to status branch
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/report-status.sh" "RUNNING (V2): Xcode ok, fetching upstream source and applying patch" || true
+
+      - name: Fetch upstream source and apply iOS V2 patch
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/work"
+          curl -fsSL --retry 3 "https://codeload.github.com/Wow-CaiCai/Coda/tar.gz/${UPSTREAM_SHA}" -o "$RUNNER_TEMP/upstream.tar.gz"
+          tar -xzf "$RUNNER_TEMP/upstream.tar.gz" -C "$RUNNER_TEMP/work"
+          mv "$RUNNER_TEMP/work/Coda-${UPSTREAM_SHA}" "$RUNNER_TEMP/work/src"
+          cd "$RUNNER_TEMP/work/src"
+          git init -q
+          PATCH="$GITHUB_WORKSPACE/patches/01-v2-motion.patch"
+          git apply --check --whitespace=nowarn "$PATCH"
+          git apply --whitespace=nowarn "$PATCH"
+          echo "Applied V2 patch cleanly."
+          echo "SOURCE_DIR=$RUNNER_TEMP/work/src" >> "$GITHUB_ENV"
+
+      - name: Build unsigned iOS app (Release)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace "$SOURCE_DIR/ios/CodaIOS.xcworkspace" \
+            -scheme CodaIOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION=0.1.7 \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Report compile finished
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/report-status.sh" "RUNNING (V2): xcodebuild succeeded! Packaging and uploading IPA..." || true
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          test -d "$APP"
+          mkdir -p "$RUNNER_TEMP/payload/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          IPA="$RUNNER_TEMP/Coda-iOS-0.1.7-v2-motion.ipa"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$IPA" Payload)
+          ls -lh "$IPA"
+          echo "IPA_PATH=$IPA" >> "$GITHUB_ENV"
+          EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")
+          echo "Binary MotionBackgroundResolverV2 symbol count:"
+          strings "$APP/$EXE" | grep -c "MotionBackgroundResolverV2" || true
+          echo "Binary NcmMotionClientV2 symbol count:"
+          strings "$APP/$EXE" | grep -c "NcmMotionClientV2" || true
+
+      - name: Publish IPA and build log to rolling pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "Coda iOS V2 整页动态背景版" \
+              --notes "重心回到整页动态背景：100% 沿用上游原版整页动态背景外观（0.45s 淡入淡出、原版流体背景与律动、歌词页退回小封面与流体背景），动效来源支持 Apple Music / 网易云音乐 / QQ音乐 多来源并发补位、本地缓存复用。原版声音，无 V1 方框叠影，不含混音与 MV。上游基线 1e8deb6 (0.1.7)。"
+          gh release upload "$RELEASE_TAG" "$IPA_PATH" "$RUNNER_TEMP/xcodebuild.log" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets,url
+
+      - name: Upload build log on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f "$RUNNER_TEMP/xcodebuild.log" ]; then
+            gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+              gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
+                --title "Coda iOS V2 整页动态背景版" \
+                --notes "自动构建记录"
+            gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/xcodebuild.log" --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+
+      - name: Report success
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/report-status.sh" "SUCCESS (V2): unsigned IPA uploaded to pre-release tag ios-v2-dev -> Coda-iOS-0.1.7-v2-motion.ipa" || true
+
+      - name: Report failure
+        if: failure()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/report-status.sh" "FAILURE (V2): see compile errors and log tail below (also uploaded to release ios-v2-dev)" || true
