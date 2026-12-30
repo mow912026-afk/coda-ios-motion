@@ -1,0 +1,29 @@
+diff --git a/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift b/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
+index 08f1b29..0c2381f 100644
+--- a/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
++++ b/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
+@@ -228,7 +228,6 @@ enum AlternativeLyricsAPI {
+         var seenSources = Set<LyricsSource>()
+         let uniqueSources = providers.filter { seenSources.insert($0).inserted }
+         let neteaseSource = uniqueSources.first { $0.provider == .netease }
+-        let qqSource = uniqueSources.first { $0.provider == .qq }
+         let amKey = "am-direct"
+         let amGeneralKey = "src:" + LyricsSource.amll.rawValue
+ 
+diff --git a/Sources/Coda/Features/Detail/PlaylistDetailView.swift b/Sources/Coda/Features/Detail/PlaylistDetailView.swift
+index 6a59685..0d35ca0 100644
+--- a/Sources/Coda/Features/Detail/PlaylistDetailView.swift
++++ b/Sources/Coda/Features/Detail/PlaylistDetailView.swift
+@@ -576,10 +576,8 @@ private struct PlaylistCurrentTrackLocator: View {
+         if userInitiated { locator.resumeAutoFollow() }
+         let dragStampAtStart = locator.lastManualDragAt
+         Task { @MainActor in
+-            if userInitiated {
+-                locator.isLocating = true
+-                defer { locator.isLocating = false }
+-            }
++            if userInitiated { locator.isLocating = true }
++            defer { if userInitiated { locator.isLocating = false } }
+             // Let a track change settle a beat before moving the list.
+             if !userInitiated {
+                 try? await Task.sleep(nanoseconds: 160_000_000)
