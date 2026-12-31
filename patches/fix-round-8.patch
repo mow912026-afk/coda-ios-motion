@@ -1,0 +1,608 @@
+diff --git a/Sources/Coda/Features/Detail/AlbumDetailView.swift b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+index fa44134..16a5a71 100644
+--- a/Sources/Coda/Features/Detail/AlbumDetailView.swift
++++ b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+@@ -16,8 +16,6 @@ struct AlbumDetailView: View {
+     @State private var authentication: String?
+     @State private var filter = ""
+     @State private var searchFocused = false
+-    @State private var searchScrollRequest: SongCollectionScrollRequest?
+-    @State private var searchScrollNonce = 0
+     @State private var isSubscribing = false
+     @ObservedObject private var downloads = DownloadManager.shared
+ 
+@@ -26,6 +24,9 @@ struct AlbumDetailView: View {
+     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+     @Environment(\.colorScheme) private var colorScheme
+     @Environment(\.replaceDestination) private var replaceDestination
++    #if os(iOS)
++    @Environment(\.appMainTitleHidden) private var appMainTitleHidden
++    #endif
+ 
+     private var isCompact: Bool { phoneLayout.isEnabled }
+ 
+@@ -86,7 +87,7 @@ struct AlbumDetailView: View {
+     private var onlineContent: some View {
+         Group {
+             if let album {
+-                SongCollectionSplitPage(scrollToRow: searchScrollRequest) {
++                SongCollectionSplitPage {
+                     albumHeader(album)
+                 } content: {
+                     if !tracks.isEmpty {
+@@ -143,12 +144,14 @@ struct AlbumDetailView: View {
+         .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
+         #if os(iOS)
+         .navigationBarTitleDisplayMode(.inline)
+-        .onChange(of: searchFocused) { focused in
+-            // The search bar sits below a tall cover; bring it above the keyboard.
+-            guard focused, phoneLayout.isEnabled else { return }
+-            searchScrollNonce += 1
+-            searchScrollRequest = SongCollectionScrollRequest(rowID: "albumImmersiveSearch", nonce: searchScrollNonce)
+-        }
++        // Phone immersive albums put the 1:1 cover at physical y = 0 under the
++        // floating glass navigation bar; once the page title scrolls away, the
++        // bar background returns behind the inline title. iPad keeps legacy layout.
++        .ignoresSafeArea(edges: phoneLayout.isEnabled ? Edge.Set.top : Edge.Set())
++        .toolbarBackground(phoneLayout.isEnabled && !appMainTitleHidden
++                           ? ToolbarBackgroundVisibility.hidden
++                           : ToolbarBackgroundVisibility.automatic,
++                           for: .navigationBar)
+         #endif
+     }
+ 
+@@ -233,6 +236,19 @@ struct AlbumDetailView: View {
+             : "\(tracks.count) 首歌曲 · \(totalDuration)"
+     }
+ 
++    /// Motion inside the album cover box: follow the currently playing track
++    /// when it belongs to this album, otherwise use the album's first track.
++    private var albumMotionTrack: Track? {
++        guard !tracks.isEmpty else { return nil }
++        if let current = player.currentTrack,
++           let match = tracks.first(where: {
++               $0.id == current.id && $0.provider.rawValue == current.provider.rawValue
++           }) {
++            return match
++        }
++        return tracks.first
++    }
++
+     @ViewBuilder
+     private func albumHeader(_ album: AlbumDetail) -> some View {
+         let metadata = albumMetadataText(album)
+@@ -242,10 +258,9 @@ struct AlbumDetailView: View {
+                 artworkURL: album.picUrl, title: album.name,
+                 subtitle: album.artist?.name ?? String(localized: "专辑"),
+                 avatarURL: album.artist?.picUrl, metadataText: metadata,
+-                filter: $filter, searchFocused: $searchFocused,
+-                searchPlaceholder: String(localized: "在专辑中搜索")
++                motionTrack: albumMotionTrack
+             ) { albumImmersiveActions(album) }
+-            .padding(.bottom, -Theme.Spacing.control)
++            .padding(.bottom, -Theme.Spacing.section)
+             .sheet(isPresented: $showFullDescription) { descriptionSheet(album) }
+         } else {
+             legacyAlbumHeader(album, metadata: metadata)
+@@ -379,10 +394,9 @@ struct AlbumDetailView: View {
+             // centered cover to a full-bleed one.
+             AlbumImmersiveHeader(
+                 artworkURL: nil, title: "", subtitle: "", avatarURL: nil,
+-                metadataText: "", filter: $filter, searchFocused: $searchFocused,
+-                isLoading: true
++                metadataText: "", isLoading: true
+             ) { Color.clear.frame(height: 46) }
+-            .padding(.bottom, -Theme.Spacing.control)
++            .padding(.bottom, -Theme.Spacing.section)
+         } else {
+             MusicLibraryHeaderSkeleton()
+         }
+diff --git a/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift b/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
+index 189a4de..8d0c8c3 100644
+--- a/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
++++ b/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
+@@ -2,26 +2,44 @@
+ import SwiftUI
+ 
+ /// Album page immersive header (iPhone albums only): a full-width, uncropped 1:1
+-/// cover sitting below the navigation bar, melting into the page's surface at
+-/// its bottom edge, then title / artist / metadata on the surface, then the
+-/// compact action bar and search bar aligned to the same 20pt page inset.
++/// cover flush to the top of the screen (navigation bar floats over it), with
++/// optional looping motion inside the cover frame and the bottom 20% dissolving
++/// into the page's cover-extension background, then title / artist / metadata
++/// and the 46pt glass action bar — no in-album search bar.
+ struct AlbumImmersiveHeader<Actions: View>: View {
+     let artworkURL: String?
+     let title: String
+     let subtitle: String
+     let avatarURL: String?
+     let metadataText: String
+-    @Binding var filter: String
+-    @Binding var searchFocused: Bool
+-    var searchPlaceholder: String = String(localized: "在专辑中搜索")
++    var motionTrack: Track? = nil
+     var isLoading = false
+     @ViewBuilder var actions: () -> Actions
+ 
+     @State private var assets: DetailArtworkAssets?
+     @State private var restMinY: CGFloat?
++    @State private var isHeaderVisible = true
++    @StateObject private var motionModel = MotionCoverModel()
++    @ObservedObject private var settings = SettingsManager.shared
++    @Environment(\.scenePhase) private var scenePhase
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+ 
+-    private var surface: Color { (assets ?? .fallback(dark: true)).immersiveBackground }
++    private var motionEnabled: Bool { settings.motionCoverEnabled && !reduceMotion }
++
++    private var motionTrackKey: String {
++        let flags = (settings.motionCoverAppleMusicEnabled ? "1" : "0")
++            + (settings.motionCoverNeteaseEnabled ? "1" : "0")
++            + (settings.motionCoverQQEnabled ? "1" : "0")
++        guard motionEnabled, let track = motionTrack, !isLoading else {
++            return "off:\(flags):\(settings.motionCoverEnabled)"
++        }
++        return "\(track.provider.rawValue):\(track.id):\(flags)"
++    }
++
++    private var topScrimOpacity: Double {
++        guard let assets else { return 0.22 }
++        return min(0.42, max(0.16, DetailArtworkPalette.topScrimAlpha(topLuminance: assets.topLuminance) * 0.75))
++    }
+ 
+     var body: some View {
+         VStack(alignment: .leading, spacing: 0) {
+@@ -32,11 +50,6 @@ struct AlbumImmersiveHeader<Actions: View>: View {
+             actions()
+                 .padding(.horizontal, Theme.Spacing.phonePage)
+                 .padding(.top, Theme.Spacing.component)
+-            PlaylistSearchBar(text: $filter, isFocused: $searchFocused, placeholder: searchPlaceholder)
+-                .disabled(isLoading)
+-                .id("albumImmersiveSearch")
+-                .padding(.horizontal, Theme.Spacing.phonePage)
+-                .padding(.top, Theme.Spacing.component)
+         }
+         .task(id: artworkURL) {
+             guard let url = artworkURL.flatMap(URL.init(string:)) else { return }
+@@ -44,6 +57,18 @@ struct AlbumImmersiveHeader<Actions: View>: View {
+             if let cached = await provider.cachedAssets(for: url) { assets = cached; return }
+             if let loaded = await provider.assets(for: url), !Task.isCancelled { assets = loaded }
+         }
++        .task(id: motionTrackKey) {
++            guard motionEnabled, let track = motionTrack, !isLoading else {
++                await motionModel.load(nil)
++                return
++            }
++            await motionModel.load(track)
++        }
++        .onAppear { isHeaderVisible = true }
++        .onDisappear {
++            isHeaderVisible = false
++            motionModel.handleClosed()
++        }
+     }
+ 
+     private var cover: some View {
+@@ -52,30 +77,56 @@ struct AlbumImmersiveHeader<Actions: View>: View {
+             let minY = geo.frame(in: .global).minY
+             let stretch = reduceMotion ? 0 : min(width * 0.4, max(0, minY - (restMinY ?? minY)))
+             let scale = 1 + stretch / max(1, width)
+-            ZStack(alignment: .bottom) {
++            ZStack {
+                 if isLoading {
+                     SkeletonView(cornerRadius: 0)
+                         .frame(width: width, height: width)
+                 } else {
+-                    // Square frame on square artwork: nothing is cropped.
+-                    CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false)
+-                        .frame(width: width, height: width)
+-                        .scaleEffect(scale, anchor: .top)
+-                        .clipped()
+-                }
++                    ZStack {
++                        // Square frame on square artwork: static cover is always
++                        // underneath, so there is no blank or black flash while a
++                        // motion loop resolves; motion fades in over its first frame.
++                        CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false)
++                            .frame(width: width, height: width)
++                            .clipped()
+ 
+-                // Bottom-only melt into the page's surface so the bottom edge has
+-                // no hard seam; the artwork itself and its top stay untouched.
+-                LinearGradient(stops: [
+-                    .init(color: surface.opacity(0), location: 0.80),
+-                    .init(color: surface.opacity(0.65), location: 0.94),
+-                    .init(color: surface, location: 1)
+-                ], startPoint: .top, endPoint: .bottom)
+-                    .frame(width: width, height: width)
+-                    .allowsHitTesting(false)
++                        NowPlayingMotionCover(displayed: motionModel.displayed,
++                                              incoming: motionModel.incoming,
++                                              incomingReady: motionModel.incomingReady,
++                                              dissolving: motionModel.dissolving,
++                                              playing: scenePhase == .active && isHeaderVisible,
++                                              onFirstFrame: { motionModel.markFirstFrame($0) },
++                                              onDissolveComplete: { motionModel.dissolveFinished() },
++                                              squareCoverMode: true)
++                            .frame(width: width, height: width)
++                            .allowsHitTesting(false)
++                            .accessibilityHidden(true)
++                    }
++                    // Alpha mask (not a solid-colour overlay): the bottom 20%
++                    // dissolves directly into the continuous C-extension background
++                    // behind it, reaching zero cover alpha at the bottom edge so
++                    // there can never be a horizontal seam.
++                    .mask {
++                        LinearGradient(stops: [
++                            .init(color: .black, location: 0.80),
++                            .init(color: .black.opacity(0.675), location: 0.87),
++                            .init(color: .black.opacity(0.35), location: 0.94),
++                            .init(color: .clear, location: 1.0)
++                        ], startPoint: .top, endPoint: .bottom)
++                    }
++
++                    // Gentle adaptive top veil keeps status bar and back button legible.
++                    LinearGradient(colors: [Color.black.opacity(topScrimOpacity), Color.clear],
++                                   startPoint: .top, endPoint: .bottom)
++                        .frame(width: width, height: min(140, width * 0.34))
++                        .frame(width: width, height: width, alignment: .top)
++                        .allowsHitTesting(false)
++                }
+             }
+             .frame(width: width, height: width)
+             .clipped()
++            .scaleEffect(scale, anchor: .top)
++            .offset(y: -stretch)
+             .onAppear { if restMinY == nil { restMinY = minY } }
+         }
+         .aspectRatio(1, contentMode: .fit)
+@@ -166,10 +217,10 @@ struct AlbumImmersiveActionBar<More: View>: View {
+                 Button(action: onPlayAll) {
+                     Label("播放", systemImage: "play.fill")
+                         .font(Theme.Typography.cardTitle)
++                        .foregroundStyle(.white)
+                         .frame(maxWidth: .infinity)
+                         .frame(height: controlSize)
+-                        .foregroundStyle(.black)
+-                        .background(Color.white, in: Capsule())
++                        .compatGlass(interactive: true, in: Capsule())
+                 }
+                 .disabled(!canPlay)
+ 
+diff --git a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
+index b35a277..b9bfe7d 100644
+--- a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
++++ b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
+@@ -6,6 +6,20 @@ import SwiftUI
+ import CoreImage
+ import CoreImage.CIFilterBuiltins
+ 
++/// Five-stop vertical base gradient for the album page's static cover-light
++/// extension (C①: fixed blurred extension of the still artwork, never per-frame).
++struct DetailImmersiveStops: Sendable {
++    let r: [Double]
++    let g: [Double]
++    let b: [Double]
++
++    static let neutral = DetailImmersiveStops(
++        r: [38.0 / 255, 46.0 / 255, 35.0 / 255, 24.0 / 255, 20.0 / 255],
++        g: [40.0 / 255, 49.0 / 255, 38.0 / 255, 26.0 / 255, 21.0 / 255],
++        b: [46.0 / 255, 56.0 / 255, 44.0 / 255, 31.0 / 255, 26.0 / 255]
++    )
++}
++
+ // Keep async results reference-backed and scalar-aligned. SIMD3<Double> in
+ // the SwiftUI task result triggers a task-allocation abort on device runtimes.
+ final class DetailArtworkAssets: @unchecked Sendable {
+@@ -21,10 +35,15 @@ final class DetailArtworkAssets: @unchecked Sendable {
+     let immersiveBlue: Double
+     /// Mean luminance of the cover's top strip (adaptive header scrim).
+     let topLuminance: Double
++    /// Pre-processed blurred cover light for `.immersive` (C①) and its base stops.
++    let immersiveGlowImage: CGImage?
++    let immersiveStops: DetailImmersiveStops
+ 
+     init(red: Double, green: Double, blue: Double, isDark: Bool, blurredImage: CGImage?,
+          immersiveRed: Double, immersiveGreen: Double, immersiveBlue: Double,
+-         topLuminance: Double = 0) {
++         topLuminance: Double = 0,
++         immersiveGlowImage: CGImage? = nil,
++         immersiveStops: DetailImmersiveStops = .neutral) {
+         self.red = red
+         self.green = green
+         self.blue = blue
+@@ -34,6 +53,8 @@ final class DetailArtworkAssets: @unchecked Sendable {
+         self.immersiveGreen = immersiveGreen
+         self.immersiveBlue = immersiveBlue
+         self.topLuminance = topLuminance
++        self.immersiveGlowImage = immersiveGlowImage
++        self.immersiveStops = immersiveStops
+     }
+ 
+     static func fallback(dark: Bool) -> DetailArtworkAssets {
+@@ -120,22 +141,148 @@ actor DetailArtworkProvider {
+             context.createCGImage($0.cropped(to: image.extent.integral), from: image.extent.integral,
+                                   format: .RGBA8, colorSpace: colorSpace)
+         }
+-        // Style B+ surface from the same decoded image: dominant RGB bin → OKLCH.
+-        var immersive = DetailArtworkPalette.immersiveSurface(red: red, green: green, blue: blue)
+-        if let dominant = DetailArtworkPalette.dominantColor(from: cgImage) {
+-            immersive = DetailArtworkPalette.immersiveSurface(red: dominant.red, green: dominant.green, blue: dominant.blue)
+-        }
++        // C① static extension background from the still artwork (never the motion
++        // video's frames): neutral covers lock to cool silver, coloured covers
++        // follow their own hue at low brightness; bottom stop anchors page inset.
++        let cExtension = Self.computeImmersiveExtension(sourceCG: blurred ?? cgImage)
+         let topLuminance = DetailArtworkPalette.topStripLuminance(from: cgImage)
+         // Always a dark page with white foreground text.
+         let assets = DetailArtworkAssets(red: baseR, green: baseG, blue: baseB,
+                                          isDark: true, blurredImage: blurred,
+-                                         immersiveRed: immersive.red, immersiveGreen: immersive.green,
+-                                         immersiveBlue: immersive.blue, topLuminance: topLuminance)
+-        cache.setObject(Box(assets), forKey: url as NSURL,
+-                        cost: blurred.map { $0.width * $0.height * 4 } ?? 0)
++                                         immersiveRed: cExtension.bottom.red,
++                                         immersiveGreen: cExtension.bottom.green,
++                                         immersiveBlue: cExtension.bottom.blue,
++                                         topLuminance: topLuminance,
++                                         immersiveGlowImage: cExtension.glow,
++                                         immersiveStops: cExtension.stops)
++        let baseCost = blurred.map { $0.width * $0.height * 4 } ?? 0
++        let glowCost = cExtension.glow.map { $0.width * $0.height * 4 } ?? 0
++        cache.setObject(Box(assets), forKey: url as NSURL, cost: baseCost + glowCost)
+         return assets
+     }
+ 
++    /// Builds the pre-blurred light layer (160×160, opaque alpha, pre-boosted for
++    /// screen blending) and a deep five-stop base gradient once per cover URL.
++    private static func computeImmersiveExtension(
++        sourceCG: CGImage
++    ) -> (glow: CGImage?, stops: DetailImmersiveStops, bottom: (red: Double, green: Double, blue: Double)) {
++        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
++        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
++
++        // 1. 40×40 statistics: decide neutral (black/white/silver) vs coloured cover.
++        let statSide = 40
++        let statByteCount = statSide * statSide * 4
++        let statPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: statByteCount)
++        defer { statPtr.deallocate() }
++        statPtr.initialize(repeating: 0, count: statByteCount)
++        let statContext = CGContext(data: statPtr, width: statSide, height: statSide,
++                                    bitsPerComponent: 8, bytesPerRow: statSide * 4,
++                                    space: colorSpace, bitmapInfo: bitmapInfo)
++        if let statContext {
++            statContext.interpolationQuality = .medium
++            statContext.draw(sourceCG, in: CGRect(x: 0, y: 0, width: statSide, height: statSide))
++        }
++        var coloredCount = 0.0
++        var chromaMass = 0.0
++        var sumR = 0.0, sumG = 0.0, sumB = 0.0, brightCount = 0.0
++        let statTotal = Double(statSide * statSide)
++        for offset in stride(from: 0, to: statByteCount, by: 4) {
++            let r = Double(statPtr[offset]) / 255.0
++            let g = Double(statPtr[offset + 1]) / 255.0
++            let b = Double(statPtr[offset + 2]) / 255.0
++            let mx = max(r, max(g, b))
++            let mn = min(r, min(g, b))
++            let sat = mx > 0.0001 ? (mx - mn) / mx : 0
++            if mx >= 0.18 && sat >= 0.25 { coloredCount += 1 }
++            chromaMass += sat * mx
++            if mx >= 0.08 {
++                sumR += r; sumG += g; sumB += b
++                brightCount += 1
++            }
++        }
++        let coloredShare = coloredCount / statTotal
++        let meanChromaMass = chromaMass / statTotal
++        let isNeutral = coloredShare < 0.22 || meanChromaMass < 0.10
++
++        // 2. Base gradient stops (all dark enough for white text, contrast >= 9:1).
++        let stops: DetailImmersiveStops
++        if isNeutral {
++            stops = .neutral
++        } else {
++            let avgR = brightCount > 0 ? sumR / brightCount : 0.2
++            let avgG = brightCount > 0 ? sumG / brightCount : 0.2
++            let avgB = brightCount > 0 ? sumB / brightCount : 0.24
++            let (h0, s0, _) = Self.rgbToHsb(red: avgR, green: avgG, blue: avgB)
++            var h = h0
++            if h > 0.16 && h < 0.32 { h -= 0.045 } // yellow leans orange, avoids olive
++            let sb = min(max(s0 * 1.1, 0.22), 0.52)
++            let spec: [(Double, Double)] = [(0.13, sb * 0.95), (0.165, sb), (0.13, sb * 0.85),
++                                           (0.09, sb * 0.6), (0.08, sb * 0.5)]
++            var rs: [Double] = [], gs: [Double] = [], bs: [Double] = []
++            for (brightness, satIn) in spec {
++                var bVal = brightness
++                let sVal = min(satIn, 0.55)
++                let raw0 = Self.hsbToRgb(h: h, s: sVal, b: bVal)
++                var c: (red: Double, green: Double, blue: Double) = (red: raw0.0, green: raw0.1, blue: raw0.2)
++                var guardCount = 0
++                while DetailArtworkPalette.whiteContrast(c) < 9.0 && bVal > 0.05 && guardCount < 20 {
++                    bVal -= 0.005
++                    let next = Self.hsbToRgb(h: h, s: sVal, b: bVal)
++                    c = (red: next.0, green: next.1, blue: next.2)
++                    guardCount += 1
++                }
++                rs.append(c.red); gs.append(c.green); bs.append(c.blue)
++            }
++            stops = DetailImmersiveStops(r: rs, g: gs, b: bs)
++        }
++
++        // 3. Glow bitmap: desaturate (strong neutral lock for monochrome covers),
++        // suppress warm cast so skin highlights never tint the page brown, push
++        // dark pixels down so blacks don't fog grey, pre-scale for screen blend.
++        let side = 160
++        let glowByteCount = side * side * 4
++        let glowPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: glowByteCount)
++        defer { glowPtr.deallocate() }
++        glowPtr.initialize(repeating: 255, count: glowByteCount)
++        guard let ctx = CGContext(data: glowPtr, width: side, height: side,
++                                  bitsPerComponent: 8, bytesPerRow: side * 4,
++                                  space: colorSpace, bitmapInfo: bitmapInfo) else {
++            let last = stops.r.count - 1
++            return (nil, stops, (stops.r[last], stops.g[last], stops.b[last]))
++        }
++        ctx.interpolationQuality = .medium
++        ctx.draw(sourceCG, in: CGRect(x: 0, y: 0, width: side, height: side))
++
++        let keep = isNeutral ? 0.12 : 0.48
++        let warmWeight = isNeutral ? 0.75 : 0.25
++        for offset in stride(from: 0, to: glowByteCount, by: 4) {
++            let r0 = Double(glowPtr[offset])
++            let g0 = Double(glowPtr[offset + 1])
++            let b0 = Double(glowPtr[offset + 2])
++            let lum = r0 * 0.2126 + g0 * 0.7152 + b0 * 0.0722
++            var gr = r0 * keep + lum * (1.0 - keep)
++            var gg = g0 * keep + lum * (1.0 - keep)
++            var gb = b0 * keep + lum * (1.0 - keep)
++            if isNeutral {
++                gr *= 0.95
++                gb *= 1.07
++            }
++            gr = min(max((gr - 8.0) * 1.22, 0), 255)
++            gg = min(max((gg - 8.0) * 1.22, 0), 255)
++            gb = min(max((gb - 8.0) * 1.22, 0), 255)
++            let warmth = min(max((gr - gb) / 30.0, 0), 1.0)
++            let suppress = 1.0 - warmWeight * warmth
++            let boost = 1.62 * 0.95 * suppress
++            glowPtr[offset] = UInt8(min(max((gr - 5.0) * boost, 0), 255))
++            glowPtr[offset + 1] = UInt8(min(max((gg - 5.0) * boost, 0), 255))
++            glowPtr[offset + 2] = UInt8(min(max((gb - 5.0) * boost, 0), 255))
++            glowPtr[offset + 3] = 255
++        }
++        let glow = ctx.makeImage()
++        let last = stops.r.count - 1
++        return (glow, stops, (stops.r[last], stops.g[last], stops.b[last]))
++    }
++
+     private static func rgbToHsb(red r: Double, green g: Double, blue b: Double) -> (Double, Double, Double) {
+         let maxV = max(r, max(g, b))
+         let minV = min(r, min(g, b))
+@@ -273,9 +420,31 @@ struct DetailArtworkBackground: ViewModifier {
+     private func artworkLayer(_ palette: DetailArtworkAssets, size: CGSize) -> some View {
+         ZStack {
+             if effectiveStyle == .immersive {
+-                // Pure flat surface: any extra gradient would seam against the
+-                // header's solid surface colour.
+-                palette.immersiveBackground
++                // C① static cover-light extension: opaque deep base gradient +
++                // fixed blurred still-cover glow (screen blend, fading downward).
++                // No video frames here, so the background never jumps as motion plays.
++                ZStack {
++                    LinearGradient(stops: Self.immersiveBaseStops(palette.immersiveStops),
++                                   startPoint: .top, endPoint: .bottom)
++                        .frame(width: size.width, height: size.height)
++                    if let glow = palette.immersiveGlowImage {
++                        ZStack(alignment: .topLeading) {
++                            Color.clear
++                            Image(decorative: glow, scale: 1)
++                                .resizable()
++                                .frame(width: size.width, height: size.width)
++                                .offset(y: size.width * 0.1865)
++                        }
++                        .frame(width: size.width, height: size.height, alignment: .topLeading)
++                        .opacity(0.88)
++                        .mask {
++                            LinearGradient(stops: Self.immersiveGlowMaskStops(size: size),
++                                           startPoint: .top, endPoint: .bottom)
++                        }
++                        .blendMode(.screen)
++                    }
++                }
++                .compositingGroup()
+             } else {
+                 palette.background
+                 if let image = palette.blurredImage {
+@@ -301,6 +470,32 @@ struct DetailArtworkBackground: ViewModifier {
+         .frame(width: size.width, height: size.height)
+         .clipped()
+     }
++
++    private static func immersiveBaseStops(_ s: DetailImmersiveStops) -> [Gradient.Stop] {
++        let locations: [CGFloat] = [0.0, 0.44, 0.58, 0.78, 1.0]
++        return (0..<5).map { i in
++            .init(color: Color(.sRGB, red: s.r[i], green: s.g[i], blue: s.b[i], opacity: 1),
++                  location: locations[i])
++        }
++    }
++
++    private static func immersiveGlowMaskStops(size: CGSize) -> [Gradient.Stop] {
++        let h = max(size.height, 1)
++        let w = max(size.width, 1)
++        let rawLocations: [CGFloat] = [0, 0.356 * w / h, 0.95 * w / h, 1.3575 * w / h, 1.765 * w / h]
++        var prev: CGFloat = 0
++        var locations: [CGFloat] = []
++        for raw in rawLocations {
++            let clamped = min(1, max(prev, raw))
++            locations.append(clamped)
++            prev = clamped
++        }
++        let colors: [Color] = [
++            Color.black.opacity(0.30), Color.black, Color.black,
++            Color.black.opacity(0.392), Color.clear
++        ]
++        return (0..<5).map { .init(color: colors[$0], location: locations[$0]) }
++    }
+ }
+ 
+ #if os(iOS)
+diff --git a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift b/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
+index 6cd23d8..de8ee5b 100644
+--- a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
++++ b/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
+@@ -176,15 +176,21 @@ struct NowPlayingMotionCover: UIViewRepresentable {
+     let playing: Bool
+     let onFirstFrame: (URL) -> Void
+     let onDissolveComplete: () -> Void
++    /// Default false preserves the Now Playing full-bleed layout and melt 1:1.
++    /// True fills a square container with no video mask or opaque base layer so
++    /// the caller's static cover and background show through during handoff.
++    var squareCoverMode = false
+ 
+     func makeUIView(context: Context) -> MotionCoverContainerView {
+         let view = MotionCoverContainerView()
++        view.squareCoverMode = squareCoverMode
+         view.onFirstFrame = onFirstFrame
+         view.onDissolveComplete = onDissolveComplete
+         return view
+     }
+ 
+     func updateUIView(_ view: MotionCoverContainerView, context: Context) {
++        view.squareCoverMode = squareCoverMode
+         view.onFirstFrame = onFirstFrame
+         view.onDissolveComplete = onDissolveComplete
+         view.sync(displayed: displayed, incoming: incoming, incomingReady: incomingReady,
+@@ -210,6 +216,7 @@ final class MotionCoverContainerView: UIView {
+     private var pendingURL: URL?
+     private var isDissolving = false
+     private var lastPlaying = false
++    var squareCoverMode = false
+ 
+     override init(frame: CGRect) {
+         super.init(frame: frame)
+@@ -239,7 +246,7 @@ final class MotionCoverContainerView: UIView {
+     override func layoutSubviews() {
+         super.layoutSubviews()
+         let width = bounds.width
+-        let height = min(width * 4 / 3, bounds.height)
++        let height = squareCoverMode ? bounds.height : min(width * 4 / 3, bounds.height)
+         baseLayer.frame = bounds
+         videoContainer.frame = CGRect(x: 0, y: 0, width: width, height: height)
+         maskLayer.frame = videoContainer.bounds
+@@ -251,8 +258,13 @@ final class MotionCoverContainerView: UIView {
+     func sync(displayed: MotionCover?, incoming: MotionCover?, incomingReady: Bool,
+               dissolving: Bool, playing: Bool) {
+         lastPlaying = playing
++        videoContainer.layer.mask = squareCoverMode ? nil : maskLayer
++        baseLayer.isHidden = squareCoverMode
++        scrimLayer.isHidden = squareCoverMode
+         let base = displayed ?? incoming
+-        baseLayer.backgroundColor = (base?.base ?? .black).uiColor.cgColor
++        if !squareCoverMode {
++            baseLayer.backgroundColor = (base?.base ?? .black).uiColor.cgColor
++        }
+ 
+         let desiredCurrent = displayed?.url
+         let desiredPending = (incoming?.url != desiredCurrent) ? incoming?.url : nil
+\ No newline at end of file
