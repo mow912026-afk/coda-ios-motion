@@ -8,10 +8,10 @@
 - CI 编译的源码树是这样叠出来的（不可跳步、不可乱序）：
   1. 上游 `Wow-CaiCai/Coda` 固定 commit `1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c`（tar.gz 解压后 `git init -q`）。
   2. 先打 `patches/01-v2-motion.patch`（sha256 `91227f699aa68bebdb6306daf9776f71e0b5a4c811f7ecc299e469402dc7f13b`）。
-  3. 再打 11 个带 sha256 强校验的补丁（顺序与 workflow 一致）：
+  3. 再打 12 个带 sha256 强校验的补丁（Build 12 workflow 起含 `FIX10`，顺序与 workflow 一致）：
      - `v2.1-inc`：从历史提交 `9ca0eb3255577ccd85a148a7a433270207996ee1` 的 `patches-v2.1/manifest.txt` 拉 12 个分片拼接（sha256 `b8c421c4…272ee6f`）。
      - `fix-round-1`、`fix-round-2`、`fix-round-3`：同从上述历史提交 `patches-v2.1/` raw 拉取（不在当前分支 `patches/` 目录里！）。
-     - `fix-round-4`、`fix-round-5`、`fix-round-7`、`fix-round-7b`、`fix-round-8`、`fix-round-9`：当前分支 `patches/` 内文件。
+     - `fix-round-4`、`fix-round-5`、`fix-round-7`、`fix-round-7b`、`fix-round-8`、`fix-round-9`、`fix-round-10`：当前分支 `patches/` 内文件。
      - `fix-round-6`：当前分支 `patches/fix-round-6.part-aa` + `part-ab` + `part-ac` 三段拼接。
 - **远端 `patches/fix-round-8.patch` 以 31,253 字节版本为准**：sha256 必须是 `cc4016e471603c6ee7f0ee96ca8da5bdaf225c6dc2f46a99db3566ae28b25a37`（与 workflow `FIX8_SHA` 一致）。它比分段间少一空行的版本多一个空行，但 `git apply` 后源码树零差异。**严禁用本地重存或重新格式化的 `fix-round-8.patch` 去覆盖它**（会导致 sha256 不符）。
 - Build 10 定稿指纹（`preflight.sh` 输出，用来证明你的本地源码树与线上 CI 编译的 Build 10 完全一致）：
@@ -19,24 +19,28 @@
   - `content_digest`：`49e0aa938e714783c762ac0e655ae46cdaca5d859910d10efcbac12217c18b32`
   - `git write-tree`：`9e7b8347ffeb0c5574199e38e428e386187b2d09`
   - 对应源码内容 = Build 10 装机版 `0.1.8 (12)`（commit `ed01fac48687c00ae05bb64810f3936f1dd6f686`，CI run `52932851814` / `#12` SUCCESS）。
-- Build 11 定稿指纹（当前最新装机版，`preflight.sh` 实测）：
+- Build 11 装机定稿指纹（Build 12 推送时的基线，`preflight.sh` 实测）：
   - 文件数：`868`
   - `content_digest`：`3c5b61389ad6b54602a0c22182618df43af3be78c30f1fa74e1a7a153d51d906`
   - `git write-tree`：`1b617f035deedf24fd12a39a4a2c0c51c4608d7e`
   - 对应源码内容 = Build 11 装机版 `0.1.8 (13)`（专辑页 A 方案，触发 commit `6a028f1d25dc0828d6cd41ef9fc09c9089cf5005`，CI run `52965804533` / `run_number=13` SUCCESS）。
-  - **注意两个编号别混**：留档目录/文件名里的 `Build 11` 是**定制代次**（第 11 代），而 `CFBundleVersion` / `EXPECTED_IOS_BUILD` 是包内 build 号 = `run_number` = **13**（Build 10 是代次 10、包内 build 号 12）。
-- **下一个增量补丁从 `fix-round-10.patch` 起编号**，只往上叠加，**绝不重打或修改 `fix-round-9`（含）及更早补丁的内容**（workflow 里它们的 sha256 是钉死的，改了必挂）。`FIX9_SHA = bc40ecd61a1d35cbf5936ef69dba46202e7a4caebefd9724b64bad22b63c84b6`（`patches/fix-round-9.patch` 固定 34,245 B）。
+  - **注意两个编号别混**：留档目录/文件名里的 `Build` 是**定制代次**，而 `CFBundleVersion` / `EXPECTED_IOS_BUILD` 是包内 build 号 = `run_number`（Build 11 代次 11、包内 build 号 13；Build 10 代次 10、包内 build 号 12；Build 12 包内 build 号以实际 CI `run_number` 为准）。
+- Build 12 配方指纹（在 Build 11 基线上叠加 `patches/fix-round-10.patch` 后，`preflight.sh` 与 CI Fetch 步骤实测一致）：
+  - `patches/fix-round-10.patch`：47,028 B，sha256 `455bd0ee21db4ff5384a26ddd5c9096fd99068b5976115c764fb9fa54036bf8d`。
+  - 叠加后源码树 `content_digest`：`109c8e31a625d5c87e26a7333a9955f4e59d01b1b910ecf82a70efb04dc80c52`（868 文件）。
+  - Build 12 是否已装机及实际包内 build 号，始终以 Mac `~/Doubao/Coda定制/当前状态.md` 为准（本文件不替代真机装机状态记录）。
+- **Build 12 使用 `fix-round-10.patch`；Build 12 触发 CI 后下一个新增量补丁从 `fix-round-11.patch` 起编号**（若 Build 12 CI 编译报错需修正，只可在 Build 12 尚未出成功包前修正重推 `fix-round-10` 并同步更新 `FIX10_SHA`，一旦 Build 12 CI 成功出包，`fix-round-10` 立即冻结），只往上叠加，**绝不重打或修改已出包补丁的内容**。`FIX9_SHA = bc40ecd61a1d35cbf5936ef69dba46202e7a4caebefd9724b64bad22b63c84b6`（`fix-round-9.patch` 固定 34,245 B），`FIX10_SHA = 455bd0ee21db4ff5384a26ddd5c9096fd99068b5976115c764fb9fa54036bf8d`。
 
 ## 2. 出包标准流程（必须按顺序走）
 
-1. **改代码并生成增量 diff**：基于精确基线树修改（Build 11 源码树，指纹 `3c5b6138…`），产出 `patches/fix-round-10.patch`（用 `git diff --no-color --src-prefix=a/ --dst-prefix=b/` 生成标准 unified diff，路径带 `a/`、`b/` 前缀）。
+1. **改代码并生成增量 diff**：基于 Build 12 基线树修改（Build 11 基线 + `fix-round-10.patch` 后，指纹 `109c8e31…`；出 Build 13 用新补丁 `fix-round-11.patch`），用 `git diff --no-color --src-prefix=a/ --dst-prefix=b/` 生成标准 unified diff（路径带 `a/`、`b/` 前缀）。
 2. **本地预检（不过不准推）**：
-   - `bash scripts/preflight.sh patches/fix-round-10.patch`（Mac 与 Linux 通用；不在仓库目录内时也可直接运行 `~/Doubao/Coda定制/工具/preflight.sh <补丁路径>`——未显式传 `--repo-root` 且当前目录无 workflow 时，会自动拉取远端 `ios-v1-build` HEAD 对应 commit 的配方快照到临时目录，用完自动清理）。
+   - 新补丁尚未接入 workflow 时：`bash ~/Doubao/Coda定制/工具/preflight.sh <新补丁路径>`（此时远端 `ios-v1-build` workflow 含已接入的旧补丁，会把它作为新增补丁在基线上试打）。**切勿**把已写进 `--repo-root` workflow `FIX<N>` 的补丁再当位置参数传给 `preflight.sh`（那等于在已打补丁的树上重复打第二次，必报 `patch does not apply`）；workflow 已含新补丁时用 `bash ~/Doubao/Coda定制/工具/preflight.sh --recipe-ref <commit>`（不带位置参数）校验远端完整配方。
    - 脚本自动读 workflow 配方校验全部旧补丁 sha256、重建基线、按顺序试打新补丁，并检查：iOS 16 禁用符号、`PlaylistDetailHero.swift` 本体哈希不变、`.styleA` 原行不删、播放页 `squareCoverMode` 不开 `true`；Mac 上额外跑 `swiftc -frontend -parse`。
    - 注意：`swiftc -frontend -parse` **只查语法不查 SDK 类型可用性**（Build 10 曾因它假通过浪费 8 分钟 CI）；iOS 16 类型兼容最终靠 CI 类型检查与禁用符号规则双重把关。
    - 全部 `PREFLIGHT PASS` 才继续；需要临时目录调试才加 `--keep-work`，用完手动删（默认自动清理）。
 3. **改 workflow（如需触发新包）**：
-   - `FIX9` 已在 Build 11 接入（workflow 当前含 `FIX1`～`FIX9`）。出 Build 12 时在 `.github/workflows/build-ios-v2.yml` 的 `Fetch upstream source` 步骤里照 `FIX9_PATCH` 格式加上 `FIX10_PATCH` 路径与 `test -f`、`FIX10_SHA`、`sha256sum`/`shasum` 两条 `printf` 末尾追加、`git apply --check` 与 `git apply` 两行，顺序接在 `FIX9` 后，`cat ... > full.patch` 末尾也要加 `"$FIX10_PATCH"`，并同步更新 `RELEASE_NOTES`。
+   - `FIX10` 已在 Build 12 接入（workflow 当前含 `FIX1`～`FIX10`）。出 Build 13 时照 `FIX10_PATCH` 格式加 `FIX11_PATCH`（变量名正则 `([A-Z0-9]+)_SHA` / `FIX([A-Z0-9]+)_PATCH`，`FIX11` 不要带下划线），并把 `FIX11` 接进 `git apply` 与 `cat ... > full.patch` 及 `RELEASE_NOTES`。
    - `MARKETING_VERSION` 目前写死 `0.1.8`，要升版本（如 `0.1.9`）需显式改这里。`CURRENT_PROJECT_VERSION=${{ github.run_number }}`：**失败跑掉的 CI 也会消耗 `run_number`**（所以 Build 10 是 `(12)` 而非 `(11)`），构建号跳号属正常，验收时以 `~/Doubao/Coda定制/expected.env` 里记录的实际预期值为准。
    - 更新 `RELEASE_NOTES` 文案；触发 CI 靠推不带 `[skip ci]` 的 `ci/*trigger*.txt` 提交。
 4. **推送与远端逐字节核对（防手拼 JSON 换行手误）**：
@@ -50,16 +54,16 @@
 ## 3. 产品与用户红线（用户已拍板，严禁擅自翻案）
 
 - **不改评论区**（用户原话“评论就这样……放着”）；**MV 暂缓不写代码**（MV 调研结论只作备查）；**绝不碰 Mac `/Applications/Coda.app`**（保持 `0.1.7` / `1`）。
-- **播放页保留 Build 9 用户真机夸“动效很棒”的整页满版动效**：`NowPlayingView` 的 `NowPlayingMotionCover` 满版铺到状态栏与底边（`.ignoresSafeArea()`），**不能退回 V1 的封面方框内动效**；`squareCoverMode` 默认 `false`（属性定义保留在 `NowPlayingMotionCover.swift` 且默认值必须为 `false`），**播放页与专辑页（Build 11 起）都不传 `squareCoverMode: true`**。不擅自改 `NowPlayingView.swift` 与 `NowPlayingMotionCover.swift` 的视觉表现。
+- **播放页保留 Build 9 用户真机夸“动效很棒”的整页满版动效**：`NowPlayingView` 的 `NowPlayingMotionCover` 满版铺到状态栏与底边（`.ignoresSafeArea()`），**不能退回 V1 的封面方框内动效**；`squareCoverMode` 默认 `false`（属性定义保留在 `NowPlayingMotionCover.swift` 且默认值必须为 `false`），**播放页与专辑页都不传 `squareCoverMode: true`**（Build 12 起专辑页头部为纯静态内嵌封面，根本不实例化 `NowPlayingMotionCover`）。不擅自改 `NowPlayingView.swift` 与 `NowPlayingMotionCover.swift` 的视觉表现。
 - **歌单页不动**：不改 `Sources/Coda/Features/Detail/PlaylistDetailHero.swift`（`PlaylistSearchBar`、`PlaylistDetailHero`、`PlaylistPrimaryActions` 三个 struct 本体都在这一个文件里）。Build 10 去搜索栏只去 `AlbumImmersiveHeader` 手机沉浸页那一处，`legacyAlbumHeader`（旧版/iPad）和歌单页照旧。
 - **`.styleA` 原有背景逻辑不动**（专辑页深色延伸走独立新增代码路径）。
-- **Build 11 专辑页 A 方案定稿形态（取代 Build 10 的「1:1 方框 + `squareCoverMode:true` + C① 固定深底」四点；后续微调以用户新反馈为准）**：
-  1. **顶部满宽 3:4 舞台贴物理顶 `y=0`**：iPhone 专辑页 `ignoresSafeArea` 顶边贴 `y=0`（上方零色块留白），复用 `NowPlayingMotionCover` **不传 `squareCoverMode`**（默认 `false` 不裁切，保留播放页同款 `baseLayer`、底部融色遮罩、顶部压暗），底部融进同色 `base`；手机沉浸页无搜索栏；`legacyAlbumHeader`（旧版/iPad 宽屏分屏）不动。
-  2. **标题与信息区排布**：标题叠在舞台底部融色尾上（配柔光 scrim 保白字可读）；歌手行、信息行、46pt 三件套（左收藏圆钮 + 中播放玻璃胶囊 `.foregroundStyle(.white).compatGlass(interactive: true, in: Capsule())` 白字白图标 + 右更多圆钮，`CompatGlassGroup` 保留）在下方同色底上；收藏、播放、更多与长按菜单保持原功能。
-  3. **静态兜底用同一 A 版式（不做小方框）**：无动效、关动效总开关、系统「减弱动态效果」时为**满宽 1:1 静态封面完整贴顶**融进同色底；静态底边色与动效 `base` 同为底部 10% 采样 + `MotionCover.readable`。动效来源 AM→网易→QQ 严格串行、三源独立开关、总开关、减弱动态效果约束照旧。
-  4. **接缝动画规则（复审 P1 修复，勿改回按颜色驱动）**：桥接带 `Rectangle().fill(currentBaseColor)` 与外部 `DetailArtworkBackground` flat 背景 `Rectangle().fill(flat)` 统一以 **`motionVisible` 是否变化**驱动 0.45s 动画（`AlbumImmersiveBaseStyle` 含 `color`+`motionVisible` 经 `AlbumImmersiveBaseColorKey` 传递，`TrackListScrollView` 透传 `flatBaseMotionVisible`）。原因：视频 A→视频 B `promoteIncoming` 时 `baseLayer` 瞬切新色而 `motionVisible` 恒为 `true`，颜色瞬切才无横线；若按 `currentBaseColor`/`flat` 颜色值驱动动画，会在 `0.97*mediaH` 或 `mediaH` 处出现 0.45s 新旧色差横线。`TrackListScrollView` 4 参重载中 `flatBaseOverride` 不设默认值以避免与 2 参原重载歧义。
-  5. **链接与降级（Build 11 新增）**：头部歌手在 `canOpenArtist`（`!isLoading && artistID != nil && artistID != 0` 且副标题去空白非空）时为 `Button` → `openDestination(.artist(id))`；曲目副标题链接仅在 iPhone（`UIDevice.current.userInterfaceIdiom == .phone`）且 `showsAlbumSubtitle && !track.album.name.isEmpty` 时用 `albumSubtitleLinks`（`" / "` 分隔，`fixedSize()`），iPad 与 macOS 走逐字未变的 `albumSubtitlePlainText`（含原 `!isCompact && style == .likedMusic ? " · " : " - "`）。`id == 0` 歌手保留名字为普通 Text；`album.id == 0` 或 `pushedDestination == Destination.album(track.album.id)` 时本专辑名降级普通 Text 防重复压栈。已知非必修边角：`ReplaceableDestination` 切平台显示其他平台版本时外层 `pushedDestination` 仍是原始值，当前专辑名仍是 Button、点击会正常多 push 一层标准详情页（非死按钮可返回，暂不改共享 `Navigation.swift`）。
-- **视觉禁忌（用户明确否决，严禁再出现）**：`#433131` 棕红/暖棕底、`#383838` 平涂中灰、写死白底黑字胶囊或珍珠银白胶囊、封面上方色块/大留白、专辑页页外整页动效、封面贴顶改回非贴顶留空；**专辑页退回 1:1 小方框 / 重新传 `squareCoverMode: true` / 无动效退回小方框**同样是 Build 11 已否决的 Build 10 旧形态，严禁擅自恢复。
+- **专辑页形态演进与当前定稿（主人 2026-12-31 真机看过 Build 11 后拍板改静态海报方案，Build 12 起生效；仅限 iPhone `phoneLayout.isEnabled`）**：
+  - **历史说明**：Build 10 为「1:1 方框 + `squareCoverMode:true`」，Build 11 改为「满宽 3:4 动效舞台贴顶 `y=0`」。主人用 Build 11 真机后对白底/黑白专辑融色灰底与暗带不满意，并最终在样式图上亲自拍板「背景直接弄成放大版的封面」「这版就差不多了，直接开干吧」。因此 Build 12 的「居中 50% 方封面 + 同心放大原封面模糊整页背景」是**主人亲自拍板的新定稿**，不是退回 Build 10（Build 10 是舞台内动效 `squareCoverMode:true` 且无放大封面整页背景）。后续只有主人明确要求才可再改形态。
+  - **Build 12 静态海报定稿形态（iPhone 专辑页）**：
+    1. **整页背景（`DetailArtworkBackground.extendedPoster`）**：同心放大原封面模糊延展海报铺满全屏（`AlbumPosterBackgroundEngine` 纯 Swift 浮点数组实现：镜像反射双线性采样、可分离 sRGB 高斯模糊、线性亮度均值混合与 `1.16` 饱和、高光预压缩、smoothstep 包络 + 8×8 网格亮度场局部对比映射到 `target_L`（0.0195～0.0815 线性亮度，白底 Brandy 也自动压成深炭色，白字对比度 ≥12）、`0.42` 幂律柔膝防糊死、亚 LSB 抖动防 OLED 色带）。后台 actor 线程生成并按 URL+屏幕宽高比缓存，海报底部 10% 均色写入 `surface` / `AppPageBackgroundKey` 与窗口底层同色——**没有任何舞台边界，从机制上消灭 Build 11 的暗横带与 `#6F6F6F` 灰底**。海报未就绪时临时用 `palette.immersiveBackground` 深色打底淡入，无灰闪。
+    2. **头部版式（`AlbumImmersiveHeader.swift`）**：纯静态，**不持有 `MotionCoverModel`、不发起任何动效查找、不发 `AlbumImmersiveBaseColorKey`**；50% 屏宽居中 1:1 封面（`cornerRadius: 14` 连续圆角 + 柔和投影，顶距 `0.31213*width`）、居中标题（`.system(size: 19.5, weight: .bold)`，**保留 `.appMainTitle()`** 以维持上滑内联导航标题）、纯文字居中歌手行（`canOpenArtist` 时 `Button` → `openDestination(.artist(id))`，保留 `.accessibilityIdentifier("albumHeaderArtist")`）、居中元数据（12pt 白 0.75），下方原样调用 `AlbumImmersiveActionBar`（46pt 玻璃三件套本体不改）与曲目行（曲目歌手/专辑跳转链接、iPad/Mac 纯文本、长按菜单等 Build 11 逻辑一律不动）；头部底部间距 `.padding(.bottom, -Theme.Spacing.small)` 不压曲目。手机页顶部 `ignoresSafeArea` 保留使海报从物理 `y=0` 铺起，左上系统玻璃返回钮原样、无搜索栏、无多余右上角按钮；`legacyAlbumHeader`（iPad/Mac）不动。
+    3. **曲目副标题链接与降级规则沿用 Build 11**（`TrackList.swift` 在 Build 12 逐字节未改）：`canOpenArtist` 与 `id==0` 降级、本专辑名普通 Text 防重复压栈等不变；`ReplaceableDestination` 多 push 一层属主人拍板先放着的小边角，不改共享 `Navigation.swift`。
+- **视觉禁忌（用户明确否决，严禁再出现）**：`#433131` 棕红/暖棕底、`#383838` 平涂中灰、写死白底黑字胶囊或珍珠银白胶囊、封面上方色块/大留白、专辑页页外整页动效；严禁擅自在播放页开启 `squareCoverMode: true`；专辑页未经主人同意不得改回 Build 10/11 旧版式。
 - **iOS 16 兼容底线**（`MinimumOSVersion=16.0`，编译 `arm64-apple-ios16.0`，Xcode 26.3）：
   - 禁裸写类型名 `ToolbarBackgroundVisibility`（改用 `.toolbarBackground(cond ? .hidden : .automatic, for: .navigationBar)` 前导点重载；同理 `.toolbarBackground` 等修饰符参数尽量用前导点）。
   - 禁 `ContentUnavailableView`（iOS 17+）、`@Observable`（iOS 17+）。
