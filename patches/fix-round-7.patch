@@ -1,0 +1,358 @@
+diff --git a/Sources/Coda/Features/Detail/AlbumDetailView.swift b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+index 0829811cab7f8794755a1a826000642cf70d4ed6..fa44134da6db85b76c91fb2f875af897ef94d83f 100644
+--- a/Sources/Coda/Features/Detail/AlbumDetailView.swift
++++ b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+@@ -143,7 +143,6 @@ struct AlbumDetailView: View {
+         .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
+         #if os(iOS)
+         .navigationBarTitleDisplayMode(.inline)
+-        .modifier(AlbumImmersiveTopInset(enabled: phoneLayout.isEnabled))
+         .onChange(of: searchFocused) { focused in
+             // The search bar sits below a tall cover; bring it above the keyboard.
+             guard focused, phoneLayout.isEnabled else { return }
+@@ -245,7 +244,8 @@ struct AlbumDetailView: View {
+                 avatarURL: album.artist?.picUrl, metadataText: metadata,
+                 filter: $filter, searchFocused: $searchFocused,
+                 searchPlaceholder: String(localized: "在专辑中搜索")
+-            ) { albumActions(album) }
++            ) { albumImmersiveActions(album) }
++            .padding(.bottom, -Theme.Spacing.control)
+             .sheet(isPresented: $showFullDescription) { descriptionSheet(album) }
+         } else {
+             legacyAlbumHeader(album, metadata: metadata)
+@@ -280,19 +280,7 @@ struct AlbumDetailView: View {
+             saveAccessibilityIdentifier: "albumSubscribe"
+         ) {
+             Menu {
+-                if let artist = album.artist {
+-                    NavigationLink(value: Destination.artist(artist.id)) {
+-                        Label("查看歌手", systemImage: "person.fill")
+-                    }
+-                }
+-                if let description = album.description, !description.isEmpty {
+-                    Button { showFullDescription = true } label: {
+-                        Label("专辑简介", systemImage: "text.alignleft")
+-                    }
+-                }
+-                PlatformPageMenu(page: page(album), replace: replaceDestination)
+-                DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)",
+-                                         name: album.name, menuPresentation: true)
++                albumMoreContent(album)
+             } label: { PlaylistMoreLabel() }
+             .preparesPlatforms(of: page(album))
+             .accessibilityLabel("更多操作")
+@@ -300,6 +288,46 @@ struct AlbumDetailView: View {
+         }
+     }
+ 
++    #if os(iOS)
++    private func albumImmersiveActions(_ album: AlbumDetail) -> some View {
++        AlbumImmersiveActionBar(
++            isSaved: isSubscribed, canSave: provider.supports(.collectionAlbums) && account.isLoggedIn(on: provider) && !isLoading,
++            canPlay: !displayedTracks.isEmpty, isSaving: isSubscribing,
++            onToggleSaved: toggleSubscribe,
++            onPlayAll: {
++                player.play(tracks: displayedTracks, source: .album(albumID),
++                            context: .album(id: albumID, name: album.name))
++            },
++            saveAccessibilityLabel: isSubscribed ? String(localized: "取消收藏专辑") : String(localized: "收藏专辑"),
++            saveAccessibilityIdentifier: "albumSubscribe"
++        ) {
++            Menu {
++                albumMoreContent(album)
++            } label: { AlbumImmersiveMoreLabel() }
++            .preparesPlatforms(of: page(album))
++            .accessibilityLabel("更多操作")
++            .accessibilityIdentifier("albumMoreActions")
++        }
++    }
++    #endif
++
++    @ViewBuilder
++    private func albumMoreContent(_ album: AlbumDetail) -> some View {
++        if let artist = album.artist {
++            NavigationLink(value: Destination.artist(artist.id)) {
++                Label("查看歌手", systemImage: "person.fill")
++            }
++        }
++        if let description = album.description, !description.isEmpty {
++            Button { showFullDescription = true } label: {
++                Label("专辑简介", systemImage: "text.alignleft")
++            }
++        }
++        PlatformPageMenu(page: page(album), replace: replaceDestination)
++        DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)",
++                                 name: album.name, menuPresentation: true)
++    }
++
+     private func descriptionSheet(_ album: AlbumDetail) -> some View {
+         NavigationStack {
+             ScenePreservingScrollView {
+@@ -353,7 +381,8 @@ struct AlbumDetailView: View {
+                 artworkURL: nil, title: "", subtitle: "", avatarURL: nil,
+                 metadataText: "", filter: $filter, searchFocused: $searchFocused,
+                 isLoading: true
+-            ) { Color.clear.frame(height: Theme.Layout.controlHeight) }
++            ) { Color.clear.frame(height: 46) }
++            .padding(.bottom, -Theme.Spacing.control)
+         } else {
+             MusicLibraryHeaderSkeleton()
+         }
+diff --git a/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift b/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
+index fe42138dd1fec7474ded240a4c55cd2ca496fb4b..189a4deb52c6c9d4654ac39f85f84688ef39e45a 100644
+--- a/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
++++ b/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
+@@ -1,11 +1,10 @@
+ #if os(iOS)
+ import SwiftUI
+ 
+-/// Album page immersive header (Build 8, style B+, style B+): a full-bleed 1:1 cover that
+-/// melts into the page's OKLCH surface, the title on a measured solid zone, and
+-/// search + actions below on the surface. iOS-only and album-only — the shared
+-/// `PlaylistHeader` is untouched for every other page, and a narrow Mac window
+-/// can never reach this (the caller gates it behind `#if os(iOS)`).
++/// Album page immersive header (iPhone albums only): a full-width, uncropped 1:1
++/// cover sitting below the navigation bar, melting into the page's surface at
++/// its bottom edge, then title / artist / metadata on the surface, then the
++/// compact action bar and search bar aligned to the same 20pt page inset.
+ struct AlbumImmersiveHeader<Actions: View>: View {
+     let artworkURL: String?
+     let title: String
+@@ -19,28 +18,25 @@ struct AlbumImmersiveHeader<Actions: View>: View {
+     @ViewBuilder var actions: () -> Actions
+ 
+     @State private var assets: DetailArtworkAssets?
+-    @State private var textBlockHeight: CGFloat = 120
+     @State private var restMinY: CGFloat?
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+ 
+     private var surface: Color { (assets ?? .fallback(dark: true)).immersiveBackground }
+-    private var scrimAlpha: Double {
+-        DetailArtworkPalette.topScrimAlpha(topLuminance: assets?.topLuminance ?? 0)
+-    }
+ 
+     var body: some View {
+-        VStack(spacing: 0) {
++        VStack(alignment: .leading, spacing: 0) {
+             cover
+-            // Actions and search live on the solid surface, below the melt.
++            infoBlock
++                .padding(.horizontal, Theme.Spacing.phonePage)
++                .padding(.top, Theme.Spacing.small)
+             actions()
+-                .padding(.top, Theme.Spacing.component)
+                 .padding(.horizontal, Theme.Spacing.phonePage)
++                .padding(.top, Theme.Spacing.component)
+             PlaylistSearchBar(text: $filter, isFocused: $searchFocused, placeholder: searchPlaceholder)
+                 .disabled(isLoading)
+                 .id("albumImmersiveSearch")
+                 .padding(.horizontal, Theme.Spacing.phonePage)
+                 .padding(.top, Theme.Spacing.component)
+-                .padding(.bottom, Theme.Spacing.small)
+         }
+         .task(id: artworkURL) {
+             guard let url = artworkURL.flatMap(URL.init(string:)) else { return }
+@@ -61,31 +57,22 @@ struct AlbumImmersiveHeader<Actions: View>: View {
+                     SkeletonView(cornerRadius: 0)
+                         .frame(width: width, height: width)
+                 } else {
++                    // Square frame on square artwork: nothing is cropped.
+                     CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false)
+                         .frame(width: width, height: width)
+                         .scaleEffect(scale, anchor: .top)
+                         .clipped()
+                 }
+ 
+-                // Melt into the surface; the solid zone starts a measured 30pt
+-                // above the title block's top so white text never sits on art.
+-                LinearGradient(stops: meltStops(width: width), startPoint: .top, endPoint: .bottom)
++                // Bottom-only melt into the page's surface so the bottom edge has
++                // no hard seam; the artwork itself and its top stay untouched.
++                LinearGradient(stops: [
++                    .init(color: surface.opacity(0), location: 0.80),
++                    .init(color: surface.opacity(0.65), location: 0.94),
++                    .init(color: surface, location: 1)
++                ], startPoint: .top, endPoint: .bottom)
+                     .frame(width: width, height: width)
+                     .allowsHitTesting(false)
+-
+-                // Adaptive top scrim: white status-bar / nav icons keep ≥ 3:1.
+-                VStack(spacing: 0) {
+-                    LinearGradient(colors: [Color.black.opacity(scrimAlpha), Color.clear],
+-                                   startPoint: .top, endPoint: .bottom)
+-                        .frame(height: 110)
+-                    Spacer(minLength: 0)
+-                }
+-                .frame(width: width, height: width)
+-                .allowsHitTesting(false)
+-
+-                textBlock
+-                    .padding(.horizontal, Theme.Spacing.phonePage)
+-                    .padding(.bottom, Theme.Spacing.component)
+             }
+             .frame(width: width, height: width)
+             .clipped()
+@@ -94,20 +81,20 @@ struct AlbumImmersiveHeader<Actions: View>: View {
+         .aspectRatio(1, contentMode: .fit)
+     }
+ 
+-    private var textBlock: some View {
+-        VStack(alignment: .leading, spacing: Theme.Spacing.small) {
++    private var infoBlock: some View {
++        VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+             if isLoading {
+                 SkeletonView(cornerRadius: 4)
+-                    .frame(width: 220, height: 26)
++                    .frame(width: 200, height: 26)
+             } else {
+                 Text(title)
+                     .font(Theme.Typography.detailTitle)
+                     .foregroundStyle(.white)
+                     .lineLimit(2)
+-                    .minimumScaleFactor(0.8)
++                    .minimumScaleFactor(0.85)
+                     .accessibilityAddTraits(.isHeader)
+-                    // The existing bar machinery shows the inline album title once
+-                    // this scrolls out — no custom scroll listener needed.
++                    // Existing bar machinery shows the inline title once this
++                    // scrolls past the top; no custom scroll listener needed.
+                     .appMainTitle()
+             }
+             HStack(spacing: Theme.Spacing.small) {
+@@ -116,60 +103,92 @@ struct AlbumImmersiveHeader<Actions: View>: View {
+                         Image(systemName: "person.crop.circle.fill")
+                             .resizable().foregroundStyle(.white.opacity(0.7))
+                     }
+-                    .frame(width: 24, height: 24)
++                    .frame(width: 20, height: 20)
+                     .clipShape(Circle())
+                 }
+-                Text(subtitle)
++                if isLoading {
++                    SkeletonView(cornerRadius: 4).frame(width: 120, height: 16)
++                } else {
++                    Text(subtitle)
++                        .font(Theme.Typography.secondary)
++                        .foregroundStyle(.white.opacity(0.88))
++                        .lineLimit(1)
++                }
++            }
++            .padding(.top, Theme.Spacing.micro)
++            if isLoading {
++                SkeletonView(cornerRadius: 4).frame(width: 170, height: 16)
++            } else if !metadataText.isEmpty {
++                Text(metadataText)
+                     .font(Theme.Typography.secondary)
+-                    .foregroundStyle(.white.opacity(0.85))
++                    .foregroundStyle(.white.opacity(0.68))
+                     .lineLimit(1)
++                    .minimumScaleFactor(0.85)
+             }
+-            Text(metadataText)
+-                .font(Theme.Typography.secondary.weight(.medium))
+-                .foregroundStyle(.white.opacity(0.6))
+-                .lineLimit(1)
+-                .minimumScaleFactor(0.8)
+         }
+         .frame(maxWidth: .infinity, alignment: .leading)
+-        .background {
+-            GeometryReader { g in
+-                Color.clear
+-                    .onAppear { textBlockHeight = g.size.height }
+-                    .onChange(of: g.size.height) { textBlockHeight = $0 }
+-            }
+-        }
+     }
++}
++
++/// Compact album action bar for the immersive header. Borrows Apple Music's
++/// clear Play-capsule hierarchy and MeloX's glass-grouped buttons: one row that
++/// spans the full content width (no inner horizontal padding of its own), 46pt
++/// tall instead of 56pt, quiet secondary circles around the primary pill.
++struct AlbumImmersiveActionBar<More: View>: View {
++    let isSaved: Bool
++    let canSave: Bool
++    let canPlay: Bool
++    let isSaving: Bool
++    let onToggleSaved: () -> Void
++    let onPlayAll: () -> Void
++    var saveAccessibilityLabel: String? = nil
++    var saveAccessibilityIdentifier = "albumSubscribe"
++    @ViewBuilder var more: () -> More
++
++    private let controlSize: CGFloat = 46
++
++    var body: some View {
++        CompatGlassGroup(spacing: Theme.Spacing.control) {
++            HStack(spacing: Theme.Spacing.control) {
++                Button(action: onToggleSaved) {
++                    CollectionStarIcon(isSelected: isSaved)
++                        .font(.system(size: 17, weight: .semibold))
++                        .scaleEffect(isSaved ? 1 : 0.85)
++                        .frame(width: controlSize, height: controlSize)
++                        .compatGlass(interactive: true, in: Circle())
++                        .contentShape(Circle())
++                }
++                .disabled(!canSave || isSaving)
++                .accessibilityLabel(saveAccessibilityLabel
++                    ?? (isSaved ? String(localized: "取消收藏专辑") : String(localized: "收藏专辑")))
++                .accessibilityIdentifier(saveAccessibilityIdentifier)
+ 
+-    /// Gradient stops in fractions of the cover height. The solid zone begins
+-    /// 30pt above the measured text block top, so the title always lands on
+-    /// ≥ 0.92 surface regardless of one or two lines.
+-    private func meltStops(width: CGFloat) -> [Gradient.Stop] {
+-        let blockTop = width - textBlockHeight - Theme.Spacing.component
+-        let solidY = max(width * 0.5, blockTop - 30)
+-        let solid = min(0.92, solidY / max(1, width))
+-        let rampStart = max(0.30, solid - 0.24)
+-        return [
+-            .init(color: surface.opacity(0), location: 0),
+-            .init(color: surface.opacity(0), location: rampStart),
+-            .init(color: surface.opacity(0.86), location: solid),
+-            .init(color: surface, location: min(1, solid + 0.08)),
+-            .init(color: surface, location: 1)
+-        ]
++                Button(action: onPlayAll) {
++                    Label("播放", systemImage: "play.fill")
++                        .font(Theme.Typography.cardTitle)
++                        .frame(maxWidth: .infinity)
++                        .frame(height: controlSize)
++                        .foregroundStyle(.black)
++                        .background(Color.white, in: Capsule())
++                }
++                .disabled(!canPlay)
++
++                more()
++            }
++        }
++        .buttonStyle(.plain)
++        .foregroundStyle(.white)
++        .frame(maxWidth: .infinity)
+     }
+ }
+ 
+-/// Lets the album cover reach the screen's top edge (under the status bar) so
+-/// the immersive header has no plain gap above it. Applied at the AlbumDetailView
+-/// call site only; the shared collection page is untouched.
+-struct AlbumImmersiveTopInset: ViewModifier {
+-    let enabled: Bool
+-    @ViewBuilder
+-    func body(content: Content) -> some View {
+-        if enabled {
+-            content.ignoresSafeArea(.container, edges: .top)
+-        } else {
+-            content
+-        }
++struct AlbumImmersiveMoreLabel: View {
++    var body: some View {
++        Image(systemName: "ellipsis")
++            .font(.system(size: 17, weight: .semibold))
++            .frame(width: 46, height: 46)
++            .compatGlass(interactive: true, in: Circle())
++            .contentShape(Circle())
+     }
+ }
+-#endif
+\ No newline at end of file
++#endif
