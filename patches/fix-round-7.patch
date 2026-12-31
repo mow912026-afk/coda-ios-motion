@@ -106,7 +106,7 @@ index fe42138dd1fec7474ded240a4c55cd2ca496fb4b..189a4deb52c6c9d4654ac39f85f84688
  #if os(iOS)
  import SwiftUI
  
--/// Album page immersive header (Build 8, style B+, style B+): a full-bleed 1:1 cover that
+-/// Album page immersive header (Build 8, style B+): a full-bleed 1:1 cover that
 -/// melts into the page's OKLCH surface, the title on a measured solid zone, and
 -/// search + actions below on the surface. iOS-only and album-only — the shared
 -/// `PlaylistHeader` is untouched for every other page, and a narrow Mac window
