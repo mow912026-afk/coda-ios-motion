@@ -1,0 +1,620 @@
+-                                               .init(color: .black.opacity(0.28), location: 0.85),
+-                                               .init(color: .clear, location: 0.97)],
+-                                       startPoint: .top, endPoint: .bottom)
+-                    }
+-                // Status bar and grabber stay visible on a bright video.
+-                LinearGradient(colors: [.black.opacity(0.28), .clear], startPoint: .top, endPoint: .bottom)
+-                    .frame(height: 110)
++    private func publish() {
++        displayed = state.displayedURL.flatMap { covers[$0] }
++        incoming = state.incomingURL.flatMap { covers[$0] }
++        incomingReady = state.incomingReady
++        dissolving = state.phase == .dissolving
++        screenHasMotion = state.screenHasMotion
++    }
++
++    private func run(_ effect: MotionHandoffReducer.Effect) {
++        switch effect {
++        case let .lookup(trackID):
++            startLookup(trackID: trackID)
++        case let .startHold(seconds):
++            holdTask?.cancel()
++            holdTask = Task { [weak self] in
++                try? await Task.sleep(for: .seconds(seconds))
++                guard !Task.isCancelled else { return }
++                self?.apply(.holdExpired)
+             }
++        case .cancelHold:
++            holdTask?.cancel(); holdTask = nil
++        case let .startFirstFrameTimeout(seconds):
++            firstFrameTask?.cancel()
++            firstFrameTask = Task { [weak self] in
++                try? await Task.sleep(for: .seconds(seconds))
++                guard !Task.isCancelled else { return }
++                self?.apply(.firstFrameTimeout)
++            }
++        case .cancelFirstFrameTimeout:
++            firstFrameTask?.cancel(); firstFrameTask = nil
++        case .beginDissolve:
++            break // the container view runs the CA animation and calls back
++        case .promoteIncoming, .clearIncoming:
++            break
++        case .stopAll:
++            lookupTask?.cancel(); holdTask?.cancel(); firstFrameTask?.cancel()
++        }
++    }
++
++    private func startLookup(trackID: Int) {
++        lookupTask?.cancel()
++        guard let track = currentTrack, track.id == trackID else { return }
++        lookupTask = Task { [weak self] in
++            // Skipping through songs should not search for each of them.
++            if await MotionBackgroundResolverV2.cached(for: track) == nil {
++                do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
++            }
++            guard !Task.isCancelled else { return }
++            guard let url = await MotionBackgroundResolverV2.video(for: track) else { return }
++            guard let cover = await MotionCover.load(url), !Task.isCancelled else { return }
++            self?.covers[url] = cover
++            self?.apply(.resolved(trackID: trackID, url: url))
+         }
+-        .ignoresSafeArea()
+-        .allowsHitTesting(false)
+-        .accessibilityHidden(true)
+     }
+ }
+ 
+-private struct LoopingVideo: UIViewRepresentable {
+-    let url: URL
++/// The motion artwork as ONE UIViewRepresentable with an internal layer stack:
++/// a base colour layer, a video container (the bottom melt mask hangs on the
++/// container, applied once), and a top scrim. The old video layer keeps opacity
++/// 1 while the new one fades 0→1 on top, so the composite never dips through the
++/// background mid-dissolve. Keeping both videos in one stable view identity
++/// avoids the SwiftUI conditional-branch rebuild that would black-flash and
++/// restart the player. Plan C and D differ only in the dissolve duration.
++struct NowPlayingMotionCover: UIViewRepresentable {
++    let displayed: MotionCover?
++    let incoming: MotionCover?
++    let incomingReady: Bool
++    let dissolving: Bool
+     let playing: Bool
+-    let onReady: () -> Void
++    let onFirstFrame: (URL) -> Void
++    let onDissolveComplete: () -> Void
++
++    func makeUIView(context: Context) -> MotionCoverContainerView {
++        let view = MotionCoverContainerView()
++        view.onFirstFrame = onFirstFrame
++        view.onDissolveComplete = onDissolveComplete
++        return view
++    }
+ 
+-    func makeUIView(context: Context) -> LoopingVideoView { LoopingVideoView(url: url) }
++    func updateUIView(_ view: MotionCoverContainerView, context: Context) {
++        view.onFirstFrame = onFirstFrame
++        view.onDissolveComplete = onDissolveComplete
++        view.sync(displayed: displayed, incoming: incoming, incomingReady: incomingReady,
++                  dissolving: dissolving, playing: playing)
++    }
++
++    static func dismantleUIView(_ view: MotionCoverContainerView, coordinator: ()) { view.teardown() }
++}
+ 
+-    func updateUIView(_ view: LoopingVideoView, context: Context) {
+-        view.onReady = onReady
+-        view.playing = playing
++/// Base colour + masked video container + top scrim, with two video slots whose
++/// layers cross-fade. Visual constants are ported 1:1 from the accepted V2 look.
++final class MotionCoverContainerView: UIView {
++    var onFirstFrame: (URL) -> Void = { _ in }
++    var onDissolveComplete: () -> Void = {}
++
++    private let baseLayer = CALayer()
++    private let videoContainer = UIView()
++    private let maskLayer = CAGradientLayer()
++    private let scrimLayer = CAGradientLayer()
++    private var currentSlot: LoopingVideoView?
++    private var pendingSlot: LoopingVideoView?
++    private var currentURL: URL?
++    private var pendingURL: URL?
++    private var isDissolving = false
++    private var lastPlaying = false
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        isUserInteractionEnabled = false
++        layer.addSublayer(baseLayer)
++        videoContainer.isUserInteractionEnabled = false
++        addSubview(videoContainer)
++        // The bottom melt: opaque through 58%, gone by 97% (V2 stops).
++        maskLayer.colors = [UIColor.black.cgColor, UIColor.black.withAlphaComponent(0.82).cgColor,
++                            UIColor.black.withAlphaComponent(0.28).cgColor, UIColor.clear.cgColor]
++        maskLayer.locations = [0.58, 0.70, 0.85, 0.97]
++        maskLayer.startPoint = CGPoint(x: 0.5, y: 0)
++        maskLayer.endPoint = CGPoint(x: 0.5, y: 1)
++        videoContainer.layer.mask = maskLayer
++        // Status bar and grabber stay visible on a bright video (V2 top scrim).
++        scrimLayer.colors = [UIColor.black.withAlphaComponent(0.28).cgColor, UIColor.clear.cgColor]
++        scrimLayer.locations = [0, 1]
++        scrimLayer.startPoint = CGPoint(x: 0.5, y: 0)
++        scrimLayer.endPoint = CGPoint(x: 0.5, y: 1)
++        layer.addSublayer(scrimLayer)
+     }
+ 
+-    static func dismantleUIView(_ view: LoopingVideoView, coordinator: ()) { view.stop() }
++    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        let width = bounds.width
++        let height = min(width * 4 / 3, bounds.height)
++        baseLayer.frame = bounds
++        videoContainer.frame = CGRect(x: 0, y: 0, width: width, height: height)
++        maskLayer.frame = videoContainer.bounds
++        scrimLayer.frame = CGRect(x: 0, y: 0, width: width, height: 110)
++        currentSlot?.frame = videoContainer.bounds
++        pendingSlot?.frame = videoContainer.bounds
++    }
++
++    func sync(displayed: MotionCover?, incoming: MotionCover?, incomingReady: Bool,
++              dissolving: Bool, playing: Bool) {
++        lastPlaying = playing
++        let base = displayed ?? incoming
++        baseLayer.backgroundColor = (base?.base ?? .black).uiColor.cgColor
++
++        let desiredCurrent = displayed?.url
++        let desiredPending = (incoming?.url != desiredCurrent) ? incoming?.url : nil
++
++        // Promote: the pending slot became the displayed one after a dissolve.
++        if let desiredCurrent, pendingURL == desiredCurrent, let slot = pendingSlot {
++            currentSlot?.removeFromSuperview()
++            currentSlot = slot
++            currentURL = desiredCurrent
++            pendingSlot = nil
++            pendingURL = nil
++            slot.layer.opacity = 1
++            slot.layer.removeAllAnimations()
++            isDissolving = false
++        }
++
++        // Reconcile the current slot.
++        if let desiredCurrent {
++            if currentURL != desiredCurrent {
++                currentSlot?.removeFromSuperview()
++                let slot = makeSlot(url: desiredCurrent)
++                slot.layer.opacity = 1
++                videoContainer.addSubview(slot)
++                slot.frame = videoContainer.bounds
++                currentSlot = slot
++                currentURL = desiredCurrent
++            }
++        } else if let slot = currentSlot {
++            slot.removeFromSuperview()
++            currentSlot = nil
++            currentURL = nil
++        }
++
++        // Reconcile the pending slot.
++        if let desiredPending {
++            if pendingURL != desiredPending {
++                pendingSlot?.removeFromSuperview()
++                let slot = makeSlot(url: desiredPending)
++                slot.layer.opacity = 0
++                videoContainer.addSubview(slot)
++                slot.frame = videoContainer.bounds
++                pendingSlot = slot
++                pendingURL = desiredPending
++            }
++        } else if let slot = pendingSlot {
++            slot.layer.removeAllAnimations()
++            slot.removeFromSuperview()
++            pendingSlot = nil
++            pendingURL = nil
++            isDissolving = false
++        }
++
++        // Playback: the current slot follows the page; the pending slot plays
++        // muted to decode its first frame even while the lyrics page hides it.
++        currentSlot?.playing = playing
++        if let pendingSlot {
++            pendingSlot.playing = !incomingReady || dissolving
++        }
++
++        // Dissolve: old layer keeps opacity 1 and pauses; new layer fades 0→1.
++        if dissolving, incomingReady, let pendingSlot, !isDissolving {
++            isDissolving = true
++            currentSlot?.playing = false
++            let fade = CABasicAnimation(keyPath: "opacity")
++            fade.fromValue = 0
++            fade.toValue = 1
++            fade.duration = MotionHandoffReducer.dissolveSeconds
++            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
++            fade.fillMode = .forwards
++            fade.isRemovedOnCompletion = false
++            CATransaction.begin()
++            CATransaction.setCompletionBlock { [weak self] in
++                self?.isDissolving = false
++                self?.onDissolveComplete()
++            }
++            pendingSlot.layer.opacity = 1
++            pendingSlot.layer.add(fade, forKey: "handoff.fade")
++            CATransaction.commit()
++        }
++    }
++
++    private func makeSlot(url: URL) -> LoopingVideoView {
++        let slot = LoopingVideoView(url: url)
++        slot.onReady = { [weak self] in self?.onFirstFrame(url) }
++        return slot
++    }
++
++    func teardown() {
++        currentSlot?.stop()
++        pendingSlot?.stop()
++        currentSlot?.removeFromSuperview()
++        pendingSlot?.removeFromSuperview()
++        currentSlot = nil
++        pendingSlot = nil
++    }
++}
++
++private extension Color {
++    /// The container works in UIKit; resolve the SwiftUI base colour once.
++    var uiColor: UIColor { UIColor(self) }
+ }
+ 
+ /// A silent looping video that keeps out of the app's own playback: no sound,
+@@ -172,4 +400,4 @@ final class LoopingVideoView: UIView {
+         (layer as? AVPlayerLayer)?.player = nil
+     }
+ }
+-#endif
++#endif
+\ No newline at end of file
+diff --git a/Sources/Coda/Features/Player/NowPlayingView.swift b/Sources/Coda/Features/Player/NowPlayingView.swift
+index ad77e12b19bed1dbb5b5e5636a513b7e093a449e..7412914981a4587630b1b708c7d963765e8bca80 100644
+--- a/Sources/Coda/Features/Player/NowPlayingView.swift
++++ b/Sources/Coda/Features/Player/NowPlayingView.swift
+@@ -141,9 +141,12 @@ struct NowPlayingView: View {
+                                      presented: player.showNowPlaying,
+                                      sourceFlags: (settings.motionCoverAppleMusicEnabled ? 1 : 0) | (settings.motionCoverNeteaseEnabled ? 2 : 0) | (settings.motionCoverQQEnabled ? 4 : 0))) {
+             // Browsing never triggers a lookup, and the cover stays in place
+-            // while the closing page animates away.
+-            guard player.showNowPlaying else { return }
++            // while the closing page animates away. Closing explicitly drops a
++            // pending incoming so it cannot swap in behind the user.
++            guard player.showNowPlaying else { motionCover.handleClosed(); return }
+             await motionCover.load(motionCoverEnabled ? player.currentTrack : nil)
++            motionCover.prefetchNext(player.upcomingTracks.first, enabled: motionCoverEnabled,
++                                     presented: player.showNowPlaying)
+         }
+         #endif
+         .onChange(of: player.currentTrack?.id) { _ in
+@@ -220,18 +223,23 @@ struct NowPlayingView: View {
+             .environment(\.colorScheme, backgroundColorScheme)
+             #if os(iOS)
+             .overlay {
+-                if let cover = motionCover.cover, usesPortraitLayout(size: size) {
++                if usesPortraitLayout(size: size) {
++                    // One stable view identity across track changes: the handoff
++                    // (old layer kept at 1, new fading in on top) happens inside
++                    // the container, so no conditional-branch rebuild black-flash.
+                     // Mounted but paused behind the lyrics, so returning to the
+                     // artwork shows a frame at once.
+-                    NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
+-                                          onReady: { motionCover.markReady(cover) })
++                    NowPlayingMotionCover(displayed: motionCover.displayed,
++                                          incoming: motionCover.incoming,
++                                          incomingReady: motionCover.incomingReady,
++                                          dissolving: motionCover.dissolving,
++                                          playing: immersive && player.isPlaying && player.showNowPlaying,
++                                          onFirstFrame: { motionCover.markFirstFrame($0) },
++                                          onDissolveComplete: { motionCover.dissolveFinished() })
+                         .opacity(immersive ? 1 : 0)
+                         .animation(.easeInOut(duration: 0.45), value: immersive)
+-                        .id(cover.url)
+-                        .transition(.opacity)
+                 }
+             }
+-            .animation(.easeInOut(duration: 0.45), value: motionCover.cover)
+             #endif
+     }
+ 
+@@ -247,10 +255,11 @@ struct NowPlayingView: View {
+         UIDevice.current.userInterfaceIdiom == .phone && settings.motionCoverEnabled && !reducePlayerMotion
+     }
+ 
+-    /// The artwork page is filled by the motion cover. Until its first frame
+-    /// is ready the still cover stays.
++    /// The artwork page is filled by the motion cover whenever there is motion
++    /// on screen — including a held old video during a handoff — not a per-track
++    /// readiness, so the page never flips back to the still cover mid-transition.
+     private func showsMotionCover(size: CGSize) -> Bool {
+-        motionCover.isReady(for: player.currentTrack) && portraitShowsArtwork && usesPortraitLayout(size: size)
++        motionCover.screenHasMotion && portraitShowsArtwork && usesPortraitLayout(size: size)
+     }
+ 
+     private var currentArtworkURL: URL? {
+@@ -643,7 +652,7 @@ struct NowPlayingView: View {
+             let frame = expanded ? portraitArtworkPageFrame : CGRect(x: headerLeading, y: 0, width: 72, height: 72)
+             let pausedInset = expanded && !player.isPlaying ? frame.width * (1 - 0.74) / 2 : 0
+             let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
+-            let motionReady = motionCover.isReady(for: player.currentTrack)
++            let motionReady = motionCover.screenHasMotion
+             NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying)
+                 .frame(width: displayedFrame.width, height: displayedFrame.height)
+                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
+@@ -653,7 +662,7 @@ struct NowPlayingView: View {
+                 // The motion cover takes over the page; the still cover comes
+                 // back as it travels to the lyrics header.
+                 .opacity(expanded && motionReady ? 0 : 1)
+-                .animation(.easeInOut(duration: 0.35), value: expanded && motionReady)
++                .animation(.easeInOut(duration: 0.45), value: expanded && motionReady)
+                 .allowsHitTesting(false)
+                 .accessibilityHidden(true)
+         }
+diff --git a/Sources/Coda/Features/Player/SongCommentsColumn.swift b/Sources/Coda/Features/Player/SongCommentsColumn.swift
+index 15e1f7715c246430db3cad7ee3e5858f562f3a68..d07d909b70e2c5657ad161a73c4bc2b0764c51b2 100644
+--- a/Sources/Coda/Features/Player/SongCommentsColumn.swift
++++ b/Sources/Coda/Features/Player/SongCommentsColumn.swift
+@@ -192,6 +192,13 @@ struct SongCommentsColumn: View {
+                     }
+                     .frame(maxWidth: .infinity)
+                 }
++                if model.usedLatestFallback, model.sort == .hot, !model.comments.isEmpty {
++                    Text("暂无精选热评，显示最新评论")
++                        .font(.system(size: 11))
++                        .foregroundStyle(.white.opacity(0.45))
++                        .frame(maxWidth: .infinity, alignment: .leading)
++                        .accessibilityIdentifier("commentFallbackNote")
++                }
+                 ForEach(model.comments) { comment in
+                     commentRow(comment)
+                 }
+diff --git a/Sources/Coda/Features/Shared/TrackListScrollView.swift b/Sources/Coda/Features/Shared/TrackListScrollView.swift
+index 3419d6651242c7e3898615bdc928f9e0c953298a..d9788479f241a45d901d6b49c0d6a0e4681490e3 100644
+--- a/Sources/Coda/Features/Shared/TrackListScrollView.swift
++++ b/Sources/Coda/Features/Shared/TrackListScrollView.swift
+@@ -763,18 +763,20 @@ extension View {
+ 
+ private struct MusicLibraryArtworkBackground: ViewModifier {
+     let artworkURL: String?
++    var style: DetailArtworkBackground.Style = .styleA
+ 
+     // Wrap the content so the artwork's light/dark verdict also sets the
+     // foreground color scheme (white text on dark art, black on light art).
+     // Off the phone layout, DetailArtworkBackground falls back to the plain
+     // library background.
+     func body(content: Content) -> some View {
+-        content.modifier(DetailArtworkBackground(artworkURL: artworkURL))
++        content.modifier(DetailArtworkBackground(artworkURL: artworkURL, style: style))
+     }
+ }
+ 
+ extension View {
+-    func musicLibraryArtworkBackground(_ artworkURL: String?) -> some View {
+-        modifier(MusicLibraryArtworkBackground(artworkURL: artworkURL))
++    func musicLibraryArtworkBackground(_ artworkURL: String?,
++                                       style: DetailArtworkBackground.Style = .styleA) -> some View {
++        modifier(MusicLibraryArtworkBackground(artworkURL: artworkURL, style: style))
+     }
+ }
+diff --git a/Tests/CodaCoreTests/MotionHandoffTests.swift b/Tests/CodaCoreTests/MotionHandoffTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..7dc525c739d7a1261b311a2feb13deeee3627bb5
+--- /dev/null
++++ b/Tests/CodaCoreTests/MotionHandoffTests.swift
+@@ -0,0 +1,132 @@
++import Foundation
++import Testing
++@testable import CodaCore
++
++@Suite("Motion handoff reducer")
++struct MotionHandoffTests {
++    private let a = URL(string: "https://example.com/a.mp4")!
++    private let b = URL(string: "https://example.com/b.mp4")!
++
++    private func showing(_ url: URL, track: Int) -> MotionHandoffReducer.State {
++        var s = MotionHandoffReducer.State()
++        _ = MotionHandoffReducer.reduce(&s, .select(trackID: track, cachedURL: url, prefetchInFlight: false))
++        _ = MotionHandoffReducer.reduce(&s, .resolved(trackID: track, url: url))
++        _ = MotionHandoffReducer.reduce(&s, .firstFrame(url: url))
++        _ = MotionHandoffReducer.reduce(&s, .dissolveFinished)
++        return s
++    }
++
++    @Test func uncachedChangeGoesStaticImmediately() {
++        var s = showing(a, track: 1)
++        let effects = MotionHandoffReducer.reduce(&s, .select(trackID: 2, cachedURL: nil, prefetchInFlight: false))
++        #expect(s.phase == .staticCover)
++        #expect(s.displayedURL == nil)
++        #expect(!s.screenHasMotion)
++        #expect(effects.contains(.lookup(trackID: 2)))
++        #expect(!effects.contains(.startHold(seconds: MotionHandoffReducer.holdSeconds)))
++    }
++
++    @Test func cachedChangeHoldsOldVideo() {
++        var s = showing(a, track: 1)
++        let effects = MotionHandoffReducer.reduce(&s, .select(trackID: 2, cachedURL: b, prefetchInFlight: false))
++        #expect(s.phase == .holding)
++        #expect(s.displayedURL == a)
++        #expect(s.screenHasMotion)
++        #expect(effects.contains(.startHold(seconds: MotionHandoffReducer.holdSeconds)))
++    }
++
++    @Test func prefetchInFlightHoldsOldVideo() {
++        var s = showing(a, track: 1)
++        _ = MotionHandoffReducer.reduce(&s, .select(trackID: 2, cachedURL: nil, prefetchInFlight: true))
++        #expect(s.phase == .holding)
++        #expect(s.displayedURL == a)
++    }
++
++    @Test func sameURLContinuesAcrossTracks() {
++        var s = showing(a, track: 1)
++        let effects = MotionHandoffReducer.reduce(&s, .select(trackID: 2, cachedURL: a, prefetchInFlight: false))
++        #expect(s.phase == .showing)
++        #expect(s.displayedURL == a)
++        #expect(s.currentTrackID == 2)
++        #expect(effects.isEmpty)
++    }
++
++    @Test func newSelectDiscardsPendingIncoming() {
++        var s = showing(a, track: 1)
++        _ = MotionHandoffReducer.reduce(&s, .select(trackID: 2, cachedURL: b, prefetchInFlight: false))
++        _ = MotionHandoffReducer.reduce(&s, .resolved(trackID: 2, url: b))
++        #expect(s.incomingURL == b)
++        // Jump to a third track before B's frame lands: B must not swap in later.
++        _ = MotionHandoffReducer.reduce(&s, .select(trackID: 3, cachedURL: nil, prefetchInFlight: false))
++        #expect(s.incomingURL == nil)
++        let late = MotionHandoffReducer.reduce(&s, .firstFrame(url: b))
++        #expect(late.isEmpty)
++        #expect(s.phase != .dissolving)
++    }
++
++    @Test func staleResolvedIsIgnored() {
++        var s = showing(a, track: 1)
++        _ = MotionHandoffReducer.reduce(&s, .select(trackID: 2, cachedURL: nil, prefetchInFlight: false))
++        let effects = MotionHandoffReducer.reduce(&s, .resolved(trackID: 1, url: b))
++        #expect(effects.isEmpty)
++        #expect(s.incomingURL == nil)
++    }
++
++    @Test func firstFrameDissolvesThenPromotes() {
++        var s = showing(a, track: 1)
++        _ = MotionHandoffReducer.reduce(&s, .select(trackID: 2, cachedURL: b, prefetchInFlight: false))
++        _ = MotionHandoffReducer.reduce(&s, .resolved(trackID: 2, url: b))
++        let start = MotionHandoffReducer.reduce(&s, .firstFrame(url: b))
++        #expect(s.phase == .dissolving)
++        #expect(start.contains(.beginDissolve(seconds: MotionHandoffReducer.dissolveSeconds)))
++        let done = MotionHandoffReducer.reduce(&s, .dissolveFinished)
++        #expect(s.phase == .showing)
++        #expect(s.displayedURL == b)
++        #expect(s.incomingURL == nil)
++        #expect(done.contains(.promoteIncoming))
++    }
++
++    @Test func holdExpiryFallsBackToStaticThenFadesIn() {
++        var s = showing(a, track: 1)
++        _ = MotionHandoffReducer.reduce(&s, .select(trackID: 2, cachedURL: b, prefetchInFlight: false))
++        _ = MotionHandoffReducer.reduce(&s, .holdExpired)
++        #expect(s.phase == .staticCover)
++        #expect(s.displayedURL == nil)
++        // The pending download still lands and fades in from the still cover.
++        _ = MotionHandoffReducer.reduce(&s, .resolved(trackID: 2, url: b))
++        _ = MotionHandoffReducer.reduce(&s, .firstFrame(url: b))
++        #expect(s.phase == .dissolving)
++        #expect(s.screenHasMotion)
++    }
++
++    @Test func firstFrameTimeoutGivesUpIncoming() {
++        var s = showing(a, track: 1)
++        _ = MotionHandoffReducer.reduce(&s, .select(trackID: 2, cachedURL: b, prefetchInFlight: false))
++        _ = MotionHandoffReducer.reduce(&s, .resolved(trackID: 2, url: b))
++        let effects = MotionHandoffReducer.reduce(&s, .firstFrameTimeout)
++        #expect(s.phase == .staticCover)
++        #expect(s.incomingURL == nil)
++        #expect(s.displayedURL == nil)
++        #expect(effects.contains(.clearIncoming))
++    }
++
++    @Test func closeDiscardsIncomingButKeepsDisplayed() {
++        var s = showing(a, track: 1)
++        _ = MotionHandoffReducer.reduce(&s, .select(trackID: 2, cachedURL: b, prefetchInFlight: false))
++        _ = MotionHandoffReducer.reduce(&s, .resolved(trackID: 2, url: b))
++        let effects = MotionHandoffReducer.reduce(&s, .closed)
++        #expect(s.incomingURL == nil)
++        #expect(s.displayedURL == a)
++        #expect(s.phase == .showing)
++        #expect(effects.contains(.clearIncoming))
++    }
++
++    @Test func nilTrackStopsEverything() {
++        var s = showing(a, track: 1)
++        let effects = MotionHandoffReducer.reduce(&s, .select(trackID: nil, cachedURL: nil, prefetchInFlight: false))
++        #expect(s.phase == .staticCover)
++        #expect(s.displayedURL == nil)
++        #expect(!s.screenHasMotion)
++        #expect(effects.contains(.stopAll))
++    }
++}
+\ No newline at end of file
+diff --git a/ThirdPartyNotices/Miulu.md b/ThirdPartyNotices/Miulu.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a57e49e85d30c2a12ae8d6c1a3a7c5e0a7a9228
+--- /dev/null
++++ b/ThirdPartyNotices/Miulu.md
+@@ -0,0 +1,25 @@
++# Miulu artwork backdrop palette (algorithm reference)
++
++Source: https://github.com/sari3l/Miulu
++File referenced: `Miulu/Services/Artwork/ArtworkBackdropPalette.swift`
++Copyright: Miulu contributors. License: GPL-3.0-only
++(https://www.gnu.org/licenses/gpl-3.0.txt).
++
++`Sources/Coda/Features/Detail/DetailArtworkPalette.swift` reimplements the
++dominant-colour selection approach used by Miulu's `ArtworkBackdropPalette`:
++a 72×72 downsample, 4-bit-per-channel RGB bucketing, a bucket score of
++`count × (0.72 + meanChroma × 1.45)` where chroma is `max − min` of the
++normalized channels, and exclusion of near-black shadows and near-white
++low-chroma highlights. Coda writes its own Swift implementation of this
++method; it does not copy Miulu source verbatim.
++
++Coda diverges from Miulu in the surface mapping: instead of Miulu's HSV
++value clamp (`value × 0.72`, clamped to 0.24…0.64), Coda converts the winning
++bucket to OKLCH and remaps lightness monotonically (`L = 0.24 + 0.06 × srcL`)
++with a chroma cap and gamut mapping, nudges yellow hues toward orange to avoid
++a dirty olive, and guarantees a minimum white-text contrast. The immersive
++album header and page background that consume this palette are Coda's own.
++
++GPL-3.0 is compatible with Coda's AGPL-3.0 via AGPL §13. This notice is
++attribution for an algorithmic reimplementation, not a verbatim inclusion of
++GPL-licensed source.
+\ No newline at end of file
+diff --git a/ThirdPartyNotices/matinee.md b/ThirdPartyNotices/matinee.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..dab929e49dd8fcec4e441964113c6c9e6d298a8c
+--- /dev/null
++++ b/ThirdPartyNotices/matinee.md
+@@ -0,0 +1,40 @@
++# matinee / OKLab colour science (algorithm reference)
++
++Source: https://github.com/matinee-engine/matinee
++File referenced: `Matinee/Features/Artwork/Artwork.swift`
++Copyright: matinee contributors. License: MIT.
++
++The OKLCH ↔ sRGB conversion in
++`Sources/Coda/Features/Detail/DetailArtworkPalette.swift` follows the OKLab
++colour space by Björn Ottosson (https://bottosson.github.io/posts/oklab/),
++whose reference implementation is public domain, as used by matinee's artwork
++palette code. Coda writes its own scalar Swift implementation (linear sRGB →
++LMS → OKLab → OKLCH and the inverse, with a chroma-reducing gamut map); it
++does not copy matinee source verbatim.
++
++matinee's chroma weighting `(max − min)²` informed the decision to weight
++buckets by chroma rather than HSV saturation. Coda's bucket score follows
++Miulu's formulation (see Miulu.md); the OKLCH remap and gamut mapping are
++Coda's own.
++
++MIT License
++
++Copyright (c) matinee contributors
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in
++all copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++THE SOFTWARE.
+\ No newline at end of file
