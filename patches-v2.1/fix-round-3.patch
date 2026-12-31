@@ -1,0 +1,473 @@
+diff --git a/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift b/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift
+index 260d2ff..0ec6052 100644
+--- a/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift
++++ b/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift
+@@ -45,27 +45,37 @@ enum AMLLLyricsAPI {
+             }
+         }
+ 
+-        var results: [LyricsCandidate] = []
+-        func fetch(id: String, matchedByID: Bool) async {
+-            guard results.count < 2 else { return }
+-            let path = "\(id).ttml"
+-            guard let ttml = try? await file(path: path),
+-                  let found = candidate(ttml: ttml, id: id, track: track, matchedByID: matchedByID)
+-            else { return }
+-            results.append(found)
+-        }
+-        for id in directIDs.prefix(4) {
+-            try Task.checkCancellation()
+-            if results.count >= 2 { break }
+-            await fetch(id: id, matchedByID: true)
+-            if results.first.map({ LyricTranslationQuality.hasRealTranslation($0.response, track: track) }) == true { break }
++        // Fetch candidates concurrently; each TTML itself races all file mirrors.
++        // Hand all valid matches to the tier filter, which picks ones with a real
++        // translation first instead of letting a translation-less first ID hide
++        // later translated ones.
++        let jobs: [(String, Bool)] = directIDs.prefix(5).map { ($0, true) }
++            + searchedIDs.prefix(3).map { ($0, false) }
++        guard !jobs.isEmpty else { return [] }
++        let fetched: [[LyricsCandidate]] = await withTaskGroup(of: [LyricsCandidate]?.self, returning: [[LyricsCandidate]].self) { group in
++            for job in jobs {
++                group.addTask {
++                    let (id, byID) = job
++                    let path = Folder.appleMusic.rawValue + "/\(id).ttml"
++                    guard let ttml = try? await file(path: path),
++                          let found = candidate(ttml: ttml, id: id, track: track, matchedByID: byID)
++                    else { return nil }
++                    let wrapped: [LyricsCandidate]? = [found]
++                    return wrapped
++                }
++            }
++            var all: [[LyricsCandidate]] = []
++            for await item in group {
++                if let item { all.append(item) }
++            }
++            return all
+         }
+-        if results.first.map({ LyricTranslationQuality.hasRealTranslation($0.response, track: track) }) != true {
+-            for id in searchedIDs.prefix(4) {
+-                try Task.checkCancellation()
+-                if results.count >= 2 { break }
+-                await fetch(id: id, matchedByID: false)
+-                if results.first.map({ LyricTranslationQuality.hasRealTranslation($0.response, track: track) }) == true { break }
++        var seenKeys = Set<String>()
++        var results: [LyricsCandidate] = []
++        // Prefer ID-matched candidates first, then keep search matches as fallback.
++        for list in fetched.sorted(by: { ($0.first?.matchedByID ?? false) && !($1.first?.matchedByID ?? false) }) {
++            for item in list where seenKeys.insert(item.id).inserted {
++                results.append(item)
+             }
+         }
+         return results
+@@ -78,9 +88,9 @@ enum AMLLLyricsAPI {
+     /// The AMLL lyrics site mirrors the platform folders and is reachable
+     /// without GitHub; jsDelivr and raw GitHub serve the repository itself.
+     static let fileBases = [
++        "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/",
+         "https://amlldb.bikonoo.com/",
+         "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/",
+-        "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/",
+     ]
+ 
+     static func candidates(for track: Track) async throws -> [LyricsCandidate] {
+@@ -214,25 +224,36 @@ enum AMLLLyricsAPI {
+     /// The first mirror holding the file wins; a missing file on one mirror
+     /// may still be on another that synced later.
+     static func file(path: String, bases: [String] = fileBases) async throws -> String? {
+-        for base in bases {
+-            try Task.checkCancellation()
+-            guard let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+-                  let url = URL(string: base + encoded) else { continue }
+-            var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
+-            request.httpShouldHandleCookies = false
+-            request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
+-            request.setValue("application/ttml+xml, application/xml;q=0.9, text/xml;q=0.8", forHTTPHeaderField: "Accept")
+-            do {
+-                let (data, response) = try await URLSession.shared.data(for: request)
+-                try Task.checkCancellation()
+-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+-                      let text = String(data: data, encoding: .utf8), text.contains("<tt") else { continue }
+-                return text
+-            } catch {
+-                try Task.checkCancellation()
++        try Task.checkCancellation()
++        guard let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
++              !bases.isEmpty else { return nil }
++        // Race mirrors in parallel so a slow bikonoo 503 or stalled jsDelivr never
++        // blocks raw GitHub (which answers in under a second).
++        return await withTaskGroup(of: String?.self, returning: String?.self) { group in
++            for base in bases {
++                group.addTask {
++                    guard let url = URL(string: base + encoded) else { return nil }
++                    var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 6)
++                    request.httpShouldHandleCookies = false
++                    request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
++                    request.setValue("application/ttml+xml, application/xml;q=0.9, text/xml;q=0.8", forHTTPHeaderField: "Accept")
++                    guard let (data, response) = try? await URLSession.shared.data(for: request),
++                          let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
++                          let text = String(data: data, encoding: .utf8), text.contains("<tt") else { return nil }
++                    let textOptional: String? = text
++                    return textOptional
++                }
+             }
++            var winner: String? = nil
++            for await result in group {
++                if let result {
++                    winner = result
++                    break
++                }
++            }
++            group.cancelAll()
++            return winner
+         }
+-        return nil
+     }
+ }
+ 
+diff --git a/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift b/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
+index 0c2381f..ad33747 100644
+--- a/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
++++ b/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
+@@ -368,9 +368,9 @@ enum AlternativeLyricsAPI {
+                     if let win = bestTranslated(list(amState)) {
+                         finalSelection = win
+                     } else {
+-                        // Give AM a 3.5 s priority window after NetEase settles
++                        // Give AM a 5.5 s priority window after NetEase settles
+                         // before letting a faster QQ translation overtake it.
+-                        let amWindowExpired = (neResolvedAt.map { now - $0 >= 3.5 } ?? false) || now >= 8.0
++                        let amWindowExpired = (neResolvedAt.map { now - $0 >= 5.5 } ?? false) || now >= 9.5
+                         let amReadyToSkip = settled(amState) || amWindowExpired
+                         if amReadyToSkip, let win = bestTranslated(list(qqState)) {
+                             // 3. QQ real translation.
+diff --git a/Sources/Coda/Core/Storage/OfflineMetadataStore.swift b/Sources/Coda/Core/Storage/OfflineMetadataStore.swift
+index c11f105..4af1f1f 100644
+--- a/Sources/Coda/Core/Storage/OfflineMetadataStore.swift
++++ b/Sources/Coda/Core/Storage/OfflineMetadataStore.swift
+@@ -21,7 +21,7 @@ struct OfflineLyrics: Codable, Sendable {
+     var savedAt: Date
+ 
+     /// Current schema version for newly stored lyrics.
+-    static let currentVersion = 3
++    static let currentVersion = 4
+     /// Found lyrics are asked again after a month; "none found" after a day.
+     static let lifetime: TimeInterval = 30 * 24 * 3600
+     static let missLifetime: TimeInterval = 24 * 3600
+diff --git a/Sources/Coda/Features/Detail/PlaylistDetailView.swift b/Sources/Coda/Features/Detail/PlaylistDetailView.swift
+index 0d35ca0..3faa762 100644
+--- a/Sources/Coda/Features/Detail/PlaylistDetailView.swift
++++ b/Sources/Coda/Features/Detail/PlaylistDetailView.swift
+@@ -274,7 +274,20 @@ struct PlaylistDetailView: View {
+                             removableFromPlaylistID: isOwnPlaylist ? playlistID : nil,
+                             onRemoved: { track in Task { await model.remove(track) } },
+                             recommendationContext: recommendationContext,
+-                            onRecommendationReduced: { model.replaceRecommendation($0, with: $1) }
++                            onRecommendationReduced: { model.replaceRecommendation($0, with: $1) },
++                            visibilityProbeTrackID: locatorState.playingTrackID,
++                            onVisibilityProbeChange: { visible in locatorState.updateCurrentVisibility(visible) }
++                        )
++                        .background(
++                            ScrollViewReader { innerProxy in
++                                Color.clear.frame(width: 0, height: 0)
++                                    .onReceive(NotificationCenter.default.publisher(for: .playlistLocatorScrollToRow)) { note in
++                                        guard let rowID = note.object as? String else { return }
++                                        withAnimation(.easeInOut(duration: 0.3)) {
++                                            innerProxy.scrollTo(rowID, anchor: .center)
++                                        }
++                                    }
++                            }
+                         )
+                     }
+ 
+@@ -480,8 +493,22 @@ private final class PlaylistLocatorState: ObservableObject {
+     private(set) var lastManualDragAt: Date = .distantPast
+     @Published private(set) var followPaused = false
+     @Published var isLocating = false
++    @Published private(set) var playingTrackID: Int?
++    @Published private(set) var currentRowVisible = true
+     private var resumeTask: Task<Void, Never>?
+ 
++    func updatePlayingTrackID(_ id: Int?) {
++        guard playingTrackID != id else { return }
++        playingTrackID = id
++        // Optimistically assume the newly playing row is about to be shown; the
++        // row probe corrects this within a frame if it is off-screen.
++        currentRowVisible = true
++    }
++
++    func updateCurrentVisibility(_ visible: Bool) {
++        if currentRowVisible != visible { currentRowVisible = visible }
++    }
++
+     var canAutoFollow: Bool {
+         Date().timeIntervalSince(lastManualDragAt) > 4.5
+     }
+@@ -532,38 +559,54 @@ private struct PlaylistCurrentTrackLocator: View {
+         return memberIDs.contains(id) || tracks.contains { $0.id == id }
+     }
+ 
++    /// Shown only when the current song belongs to this list and its row has
++    /// scrolled off-screen. It disappears as soon as the row is visible again.
++    private var shouldShowLocator: Bool {
++        isMemberOfPlaylist && !locator.currentRowVisible
++    }
++
+     var body: some View {
+         Group {
+-            if isMemberOfPlaylist {
++            if shouldShowLocator {
+                 Button {
+                     jumpToCurrent(userInitiated: true)
+                 } label: {
+-                    ZStack {
+-                        Circle()
+-                            .fill(.regularMaterial)
+-                            .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.14), radius: 8, y: 3)
+-                        Circle()
+-                            .strokeBorder(locator.followPaused ? Theme.accent.opacity(0.85) : Color.primary.opacity(0.1), lineWidth: locator.followPaused ? 1.5 : 1)
++                    HStack(spacing: 5) {
+                         if locator.isLocating {
+                             ProgressView()
+-                                .scaleEffect(0.75)
++                                .scaleEffect(0.55)
++                                .frame(width: 14, height: 14)
+                         } else {
+-                            Image(systemName: "scope")
+-                                .font(.system(size: 20, weight: .medium))
+-                                .foregroundStyle(locator.followPaused ? Theme.accent : Color.primary)
++                            Image(systemName: "location.fill")
++                                .font(.system(size: 11, weight: .semibold))
++                                .foregroundStyle(Theme.accent)
+                         }
++                        Text("回到当前播放")
++                            .font(.system(size: 12, weight: .medium))
++                            .foregroundStyle(Color.primary)
++                            .lineLimit(1)
+                     }
+-                    .frame(width: 46, height: 46)
+-                    .contentShape(Circle())
++                    .padding(.horizontal, 12)
++                    .padding(.vertical, 7)
++                    .background(.regularMaterial, in: Capsule())
++                    .overlay(
++                        Capsule()
++                            .strokeBorder(Theme.accent.opacity(0.28), lineWidth: 0.8)
++                    )
++                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.12), radius: 6, y: 2)
++                    .contentShape(Capsule())
+                 }
+                 .buttonStyle(.plain)
+-                .accessibilityLabel("定位到当前播放")
++                .accessibilityLabel("回到当前播放")
+                 .accessibilityHint("滚动到正在播放的歌曲并恢复自动跟随")
+-                .transition(.scale.combined(with: .opacity))
++                .transition(.asymmetric(insertion: .opacity.combined(with: .move(edge: .bottom)), removal: .opacity))
+             }
+         }
+-        .animation(.easeInOut(duration: 0.2), value: isMemberOfPlaylist)
++        .padding(.bottom, -14)
++        .animation(.easeOut(duration: 0.22), value: shouldShowLocator)
++        .onAppear { locator.updatePlayingTrackID(currentTrackID) }
+         .onChange(of: currentTrackID) { newID in
++            locator.updatePlayingTrackID(newID)
+             guard newID != nil else { return }
+             // Auto-follow on song change unless the user just scrolled manually.
+             guard locator.canAutoFollow else { return }
+@@ -599,20 +642,14 @@ private struct PlaylistCurrentTrackLocator: View {
+             }
+             guard let target = findCurrent(in: tracks) else { return }
+ 
+-            // 3. Converge on the row in the outer ScrollView. Lazy stacks estimate
+-            //    off-screen row heights, so a few spaced passes land precisely.
++            // 3. Converge on the row inside SongCollectionSplitPage's own
++            //    ScenePreservingScrollView via its inner ScrollViewReader. Lazy
++            //    stacks estimate off-screen heights, so a few spaced passes
++            //    land precisely.
+             NotificationCenter.default.post(name: .sceneProgrammaticJump, object: nil)
+-            let passes = userInitiated ? 5 : 3
++            let passes = userInitiated ? 4 : 3
+             for step in 0..<passes {
+-                if userInitiated {
+-                    withAnimation(step == 0 ? .easeInOut(duration: 0.3) : .easeOut(duration: 0.2)) {
+-                        proxy.scrollTo(String(target.id), anchor: .center)
+-                    }
+-                } else {
+-                    withAnimation(.easeInOut(duration: 0.32)) {
+-                        proxy.scrollTo(String(target.id), anchor: .center)
+-                    }
+-                }
++                NotificationCenter.default.post(name: .playlistLocatorScrollToRow, object: String(target.id))
+                 if step < passes - 1 {
+                     try? await Task.sleep(nanoseconds: 210_000_000)
+                     // Yield immediately if the user grabs and scrolls the list mid-jump.
+@@ -624,3 +661,10 @@ private struct PlaylistCurrentTrackLocator: View {
+     }
+ }
+ #endif
++
++
+extension Notification.Name {
++    /// Posted by the playlist locator to perform a `scrollTo` inside the inner
++    /// `ScrollViewReader` that actually wraps the track rows' ScrollView.
++    static let playlistLocatorScrollToRow = Notification.Name("CodaPlaylistLocatorScrollToRow")
++}
+diff --git a/Sources/Coda/Features/Shared/TrackList.swift b/Sources/Coda/Features/Shared/TrackList.swift
+index b4be4a4..e50b87c 100644
+--- a/Sources/Coda/Features/Shared/TrackList.swift
++++ b/Sources/Coda/Features/Shared/TrackList.swift
+@@ -920,6 +920,8 @@ struct TrackListView: View {
+     var selection: Binding<Set<Int>>?
+     var layout: Layout = .stack
+     var horizontalLayout: HorizontalLayout?
++    var visibilityProbeTrackID: Int? = nil
++    var onVisibilityProbeChange: ((Bool) -> Void)? = nil
+ 
+     // Playback state belongs to TrackRow; the list only starts playback.
+     private let player = PlayerService.shared
+@@ -1041,6 +1043,12 @@ struct TrackListView: View {
+                     trailingInset: Theme.Layout.trackRowHorizontalInset)
+             }
+         }
++        .background {
++            if let probeID = visibilityProbeTrackID, track.id == probeID,
++               let onVisibility = onVisibilityProbeChange {
++                TrackRowVisibilityProbe(onVisibilityChange: onVisibility)
++            }
++        }
+     }
+ 
+     private var separatorLeadingInset: CGFloat {
+@@ -1116,3 +1124,108 @@ struct AddToPlaylistSheet: View {
+             #endif
+     }
+ }
++
++
++#if os(iOS)
++/// Reports whether the row carrying this probe is currently visible inside its
++/// enclosing UIScrollView (clear of the mini-player band at the bottom). Only
++/// invokes the callback when the boolean visibility flips, so continuous scroll
++/// offsets cost a rect comparison per frame without re-rendering the list.
++private struct TrackRowVisibilityProbe: UIViewRepresentable {
++    let onVisibilityChange: (Bool) -> Void
++
++    func makeUIView(context: Context) -> ProbeView {
++        let view = ProbeView()
++        view.isUserInteractionEnabled = false
++        view.backgroundColor = .clear
++        view.onVisibilityChange = onVisibilityChange
++        return view
++    }
++
++    func updateUIView(_ view: ProbeView, context: Context) {
++        view.onVisibilityChange = onVisibilityChange
++        view.reevaluate()
++    }
++
++    static func dismantleUIView(_ view: ProbeView, coordinator: Void) {
++        view.stopObserving(reportGone: true)
++    }
++
++    final class ProbeView: UIView {
++        var onVisibilityChange: ((Bool) -> Void)?
++        private weak var observedScroll: UIScrollView?
++        private var observations: [NSKeyValueObservation] = []
++        private var lastVisible: Bool?
++
++        override func didMoveToWindow() {
++            super.didMoveToWindow()
++            if window == nil {
++                stopObserving(reportGone: true)
++            } else {
++                attachAndEvaluate()
++            }
++        }
++
++        override func layoutSubviews() {
++            super.layoutSubviews()
++            attachAndEvaluate()
++        }
++
++        func reevaluate() {
++            attachAndEvaluate()
++        }
++
++        private func findScrollView() -> UIScrollView? {
++            var current = superview
++            while let view = current {
++                if let scroll = view as? UIScrollView, !(scroll is UITextView) { return scroll }
++                current = view.superview
++            }
++            return nil
++        }
++
++        private func attachAndEvaluate() {
++            guard window != nil else { return }
++            if let target = findScrollView(), observedScroll !== target {
++                stopObserving(reportGone: false)
++                observedScroll = target
++                observations = [
++                    target.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
++                        self?.evaluateNow()
++                    },
++                    target.observe(\.bounds, options: [.new]) { [weak self] _, _ in
++                        self?.evaluateNow()
++                    }
++                ]
++            }
++            evaluateNow()
++        }
++
++        private func evaluateNow() {
++            guard let onVisibilityChange, window != nil, let scroll = observedScroll, scroll.window != nil else { return }
++            let rowRect = convert(bounds, to: window)
++            let scrollRect = scroll.convert(scroll.bounds, to: window)
++            let visible = rowRect.height > 0 && rowRect.maxY > scrollRect.minY + 8
++                && rowRect.minY < scrollRect.maxY - 108
++            guard visible != lastVisible else { return }
++            lastVisible = visible
++            DispatchQueue.main.async { onVisibilityChange(visible) }
++        }
++
++        func stopObserving(reportGone: Bool) {
++            observations.removeAll()
++            observedScroll = nil
++            if reportGone, lastVisible != false {
++                lastVisible = false
++                let callback = onVisibilityChange
++                DispatchQueue.main.async { callback?(false) }
++            }
++        }
++    }
++}
++#else
++private struct TrackRowVisibilityProbe: View {
++    let onVisibilityChange: (Bool) -> Void
++    var body: some View { Color.clear }
++}
++#endif
+diff --git a/Sources/Coda/Features/Shared/TrackListScrollView.swift b/Sources/Coda/Features/Shared/TrackListScrollView.swift
+index 3b700c9..3419d66 100644
+--- a/Sources/Coda/Features/Shared/TrackListScrollView.swift
++++ b/Sources/Coda/Features/Shared/TrackListScrollView.swift
+@@ -180,6 +180,8 @@ struct MusicTrackPanel: View {
+     var onRecommendationReduced: ((Track, Track) -> Void)?
+     var trailingText: ((Track) -> String?)?
+     var selection: Binding<Set<Int>>? = nil
++    var visibilityProbeTrackID: Int? = nil
++    var onVisibilityProbeChange: ((Bool) -> Void)? = nil
+     @Environment(\.horizontalSizeClass) private var sizeClass
+     @Environment(\.musicLibraryContentWidth) private var contentWidth
+     @ScaledMetric(relativeTo: .body) private var compactRowHeight: CGFloat = Theme.Layout.trackRowHeight
+@@ -213,7 +215,9 @@ struct MusicTrackPanel: View {
+                       trailingText: trailingText,
+                       onLastTrackAppear: horizontalLayout == nil ? onLastTrackAppear : nil,
+                       selection: selection,
+-                      horizontalLayout: horizontalLayout)
++                      horizontalLayout: horizontalLayout,
++                      visibilityProbeTrackID: visibilityProbeTrackID,
++                      onVisibilityProbeChange: onVisibilityProbeChange)
+     }
+ 
+     private var horizontalShelf: some View {
