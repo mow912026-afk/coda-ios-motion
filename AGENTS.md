@@ -24,11 +24,11 @@
   - `content_digest`：`3c5b61389ad6b54602a0c22182618df43af3be78c30f1fa74e1a7a153d51d906`
   - `git write-tree`：`1b617f035deedf24fd12a39a4a2c0c51c4608d7e`
   - 对应源码内容 = Build 11 装机版 `0.1.8 (13)`（专辑页 A 方案，触发 commit `6a028f1d25dc0828d6cd41ef9fc09c9089cf5005`，CI run `52965804533` / `run_number=13` SUCCESS）。
-  - **注意两个编号别混**：留档目录/文件名里的 `Build` 是**定制代次**，而 `CFBundleVersion` / `EXPECTED_IOS_BUILD` 是包内 build 号 = `run_number`（Build 11 代次 11、包内 build 号 13；Build 10 代次 10、包内 build 号 12；Build 12 包内 build 号以实际 CI `run_number` 为准）。
+  - **注意两个编号别混**：留档目录/文件名里的 `Build` 是**定制代次**，而 `CFBundleVersion` / `EXPECTED_IOS_BUILD` 是包内 build 号 = `run_number`（Build 12 代次 12、包内 build 号 14；Build 11 代次 11、包内 build 号 13；Build 10 代次 10、包内 build 号 12）。
 - Build 12 配方指纹（在 Build 11 基线上叠加 `patches/fix-round-10.patch` 后，`preflight.sh` 与 CI Fetch 步骤实测一致）：
   - `patches/fix-round-10.patch`：47,028 B，sha256 `455bd0ee21db4ff5384a26ddd5c9096fd99068b5976115c764fb9fa54036bf8d`。
   - 叠加后源码树 `content_digest`：`109c8e31a625d5c87e26a7333a9955f4e59d01b1b910ecf82a70efb04dc80c52`（868 文件）。
-  - Build 12 是否已装机及实际包内 build 号，始终以 Mac `~/Doubao/Coda定制/当前状态.md` 为准（本文件不替代真机装机状态记录）。
+  - Build 12 已出包并已装机（包内 `0.1.8 (14)`，触发 commit `071444dcc49e8aca48545c66964c07772a53e02b`，recipe commit `b23e6903074369f9bdd1f9957f11aa8d06681e19`，FIX10 cmp commit `7da1fb1a339a63100d3581390597e06b878ba18b`，CI run `52995318241` / `run_number=14` SUCCESS，2027-01-01 00:25 同 Bundle 覆盖装进「可待因」，`验收.sh` 退出码 0、14 通过/0 失败/0 未验）；实时装机与真机体验状态始终以 Mac `~/Doubao/Coda定制/当前状态.md` 为准（本文件不替代真机装机状态记录）。
 - **Build 12 使用 `fix-round-10.patch`；Build 12 触发 CI 后下一个新增量补丁从 `fix-round-11.patch` 起编号**（若 Build 12 CI 编译报错需修正，只可在 Build 12 尚未出成功包前修正重推 `fix-round-10` 并同步更新 `FIX10_SHA`，一旦 Build 12 CI 成功出包，`fix-round-10` 立即冻结），只往上叠加，**绝不重打或修改已出包补丁的内容**。`FIX9_SHA = bc40ecd61a1d35cbf5936ef69dba46202e7a4caebefd9724b64bad22b63c84b6`（`fix-round-9.patch` 固定 34,245 B），`FIX10_SHA = 455bd0ee21db4ff5384a26ddd5c9096fd99068b5976115c764fb9fa54036bf8d`。
 
 ## 2. 出包标准流程（必须按顺序走）
@@ -87,7 +87,7 @@
 - **装后验收统一跑 `~/Doubao/Coda定制/验收.sh`**：
   - 它会查续签库只读记录、缓存 IPA 与留档一致性、`devicectl` 手机端仅 1 个 Coda 且版本号正确、Mac `/Applications/Coda.app` 未动、Sideloadly GUI 与 daemon 在跑，并复验留档 `SHA256SUMS.txt`。
   - `devicectl` 手机状态实测有 `available (paired)`、`connected`（已连上、隧道建立中）和 `unavailable`。前两种都应直接发 `device info apps` 查询（自动重试，CoreDevice 会自动拉起隧道）；只有重试后仍未拿到真实列表才标 **未验**，拿到真实列表后版本/数量/Bundle ID 不符才判 **失败**。`验收.sh` 退出码：`0`=全过、`1`=有硬失败、`2`=无硬失败但有未验项（退出码 2 不算全过）。手机未连接时**严禁为了补这条检查去重装 App**，等手机在线后重跑补上即可。
-- **自动续签前提与既有隐患**：需 Mac 不睡眠 + Sideloadly GUI 与 daemon 都在跑 + 手机同 Wi-Fi 或 USB + Apple ID 会话有效。既有隐患：`option-no-daemon-autorun=1`（Mac 重启后 daemon 自动拉起未实测）。Build 11（`id=17`，`ipa_id=17`，`last_updated=2026-12-31 21:00:20`，旧 `id=16` 已被 Sideloadly 正常软删替换）粗算约 **2027-01-04 21:00 开续签窗口、2027-01-07 21:00 到期**（以 daemon 实际刷新为准）。Build 11 装后 `验收.sh` 退出码 0（14 通过 / 0 失败 / 0 未验）。
+- **自动续签前提与既有隐患**：需 Mac 不睡眠 + Sideloadly GUI 与 daemon 都在跑 + 手机同 Wi-Fi 或 USB + Apple ID 会话有效。既有隐患：`option-no-daemon-autorun=1`（Mac 重启后 daemon 自动拉起未实测）。**当前装机 Build 12**（`0.1.8 (14)`）续签库唯一非删除记录为 `id=18`（`ipa_id=18`，`version=0.1.8`，`last_updated=2027-01-01 00:25:54.235878+08:00`，旧 `id=16`/`id=17` 已正常软删；`one_off=0`、`known_ttl=7`、`refresh_at_hours=96`、`last_error=''`、`failures_count=0`），续签缓存包 `781226810e9ec6c5c285aeae496639c6.ipa`（11,700,431 B，MD5 `781226810e9ec6c5c285aeae496639c6`）与 Build 12 留档 IPA 一致；粗算约 **2027-01-05 00:25 CST 开续签窗口、2027-01-08 00:25 CST 到期**（以 daemon 实际刷新为准）。Build 12 装后 `验收.sh` 退出码 0（14 通过 / 0 失败 / 0 未验）。（历史 Build 11 曾为 `id=17`，2026-12-31 21:00 签，已被替换。）
 
 ## 5. 多模型（含千问）协作与记忆约定
 
