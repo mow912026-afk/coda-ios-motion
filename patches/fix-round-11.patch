@@ -1,0 +1,341 @@
+diff --git a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
+index 38d5f9c..95b6aa7 100644
+--- a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
++++ b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
+@@ -493,10 +493,8 @@ enum AlbumPosterBackgroundEngine {
+         let h = max(32, Int((Double(w) * safeAspect).rounded()))
+         let k = Double(w) / refW
+ 
+-        // 1. Decode source into 512x512 sRGB RGBA8 for fast bilinear sampling.
+         let srcSide = 512
+-        let srcByteCount = srcSide * srcSide * 4
+-        var srcBytes = [UInt8](repeating: 0, count: srcByteCount)
++        var srcBytes = [UInt8](repeating: 0, count: srcSide * srcSide * 4)
+         guard let srcCtx = srcBytes.withUnsafeMutableBytes({ raw -> CGContext? in
+             guard let base = raw.baseAddress else { return nil }
+             return CGContext(data: base, width: srcSide, height: srcSide,
+@@ -507,7 +505,6 @@ enum AlbumPosterBackgroundEngine {
+         srcCtx.interpolationQuality = .high
+         srcCtx.draw(cgImage, in: CGRect(x: 0, y: 0, width: srcSide, height: srcSide))
+ 
+-        // 2. Reference-space geometry (identical to the approved Python script).
+         let coverSide = 0.5004 * refW
+         let coverTop = 0.31213 * refW
+         let coverBottom = coverTop + coverSide
+@@ -519,9 +516,7 @@ enum AlbumPosterBackgroundEngine {
+         let leftX = cxBg - zoomSide * 0.5
+         let topY = cyBg - zoomSide * 0.5
+ 
+-        // Per-column and per-row bilinear taps (mirror reflect).
+-        var tapX0 = [Int](repeating: 0, count: w)
+-        var tapX1 = [Int](repeating: 0, count: w)
++        var tapX0 = [Int](repeating: 0, count: w), tapX1 = [Int](repeating: 0, count: w)
+         var fracX = [Double](repeating: 0, count: w)
+         for x in 0..<w {
+             let xr = (Double(x) + 0.5) / k
+@@ -531,8 +526,7 @@ enum AlbumPosterBackgroundEngine {
+             tapX1[x] = reflectSampleIndex(x0 + 1, srcSide)
+             fracX[x] = sx - Double(x0)
+         }
+-        var tapY0 = [Int](repeating: 0, count: h)
+-        var tapY1 = [Int](repeating: 0, count: h)
++        var tapY0 = [Int](repeating: 0, count: h), tapY1 = [Int](repeating: 0, count: h)
+         var fracY = [Double](repeating: 0, count: h)
+         for y in 0..<h {
+             let yr = (Double(y) + 0.5) / k
+@@ -545,215 +539,152 @@ enum AlbumPosterBackgroundEngine {
+ 
+         var sampled = [Double](repeating: 0, count: w * h * 3)
+         for y in 0..<h {
+-            let r0 = tapY0[y] * srcSide
+-            let r1 = tapY1[y] * srcSide
+-            let fy = fracY[y]
+-            let rowOut = y * w * 3
++            let r0 = tapY0[y] * srcSide, r1 = tapY1[y] * srcSide, fy = fracY[y]
+             for x in 0..<w {
+-                let p00 = (r0 + tapX0[x]) * 4
+-                let p10 = (r0 + tapX1[x]) * 4
+-                let p01 = (r1 + tapX0[x]) * 4
+-                let p11 = (r1 + tapX1[x]) * 4
++                let p00 = (r0 + tapX0[x]) * 4, p10 = (r0 + tapX1[x]) * 4
++                let p01 = (r1 + tapX0[x]) * 4, p11 = (r1 + tapX1[x]) * 4
+                 let fx = fracX[x]
+-                let w00 = (1.0 - fx) * (1.0 - fy)
+-                let w10 = fx * (1.0 - fy)
+-                let w01 = (1.0 - fx) * fy
+-                let w11 = fx * fy
+-                let o = rowOut + x * 3
++                let w00 = (1-fx)*(1-fy), w10 = fx*(1-fy), w01 = (1-fx)*fy, w11 = fx*fy
++                let o = (y * w + x) * 3
+                 for c in 0..<3 {
+-                    let v = Double(srcBytes[p00 + c]) * w00 + Double(srcBytes[p10 + c]) * w10
+-                        + Double(srcBytes[p01 + c]) * w01 + Double(srcBytes[p11 + c]) * w11
+-                    sampled[o + c] = v / 255.0
++                    sampled[o+c] = (Double(srcBytes[p00+c])*w00 + Double(srcBytes[p10+c])*w10
++                                  + Double(srcBytes[p01+c])*w01 + Double(srcBytes[p11+c])*w11) / 255.0
+                 }
+             }
+         }
+ 
+-        // 3. Separable Gaussian blur in sRGB space.
+         let blurred = separableBlur(sampled, width: w, height: h, channels: 3,
+-                                    sigmaX: 0.03902 * Double(w),
+-                                    sigmaY: 0.04410 * Double(w))
++                                    sigmaX: 0.110 * Double(w),
++                                    sigmaY: 0.135 * Double(w))
+ 
+-        // 4. Linear light conversion and mean luminance.
+         let pixelCount = w * h
+         var lin = [Double](repeating: 0, count: pixelCount * 3)
+-        var sumLum = 0.0
++        var sumR = 0.0, sumG = 0.0, sumB = 0.0
+         for p in 0..<pixelCount {
+             let o = p * 3
+-            let r = srgbToLinear(blurred[o])
+-            let g = srgbToLinear(blurred[o + 1])
+-            let b = srgbToLinear(blurred[o + 2])
+-            lin[o] = r; lin[o + 1] = g; lin[o + 2] = b
+-            sumLum += luminance(r, g, b)
+-        }
+-        let meanLum = sumLum / Double(max(pixelCount, 1))
+-        let meanR = meanLum * 1.02
+-        let meanG = meanLum * 0.96
+-        let meanB = meanLum * 0.90
++            let r = srgbToLinear(blurred[o]), g = srgbToLinear(blurred[o+1]), b = srgbToLinear(blurred[o+2])
++            lin[o] = r; lin[o+1] = g; lin[o+2] = b
++            sumR += r; sumG += g; sumB += b
++        }
++        let nD = Double(max(pixelCount, 1))
++        let fR = sumR / nD, fG = sumG / nD, fB = sumB / nD
++        // Anchor hue direction: saturated version of field mean
++        let fL = luminance(fR, fG, fB)
++        let aR = max(fL + 1.5 * (fR - fL), 0.0)
++        let aG = max(fL + 1.5 * (fG - fL), 0.0)
++        let aB = max(fL + 1.5 * (fB - fL), 0.0)
++        let aDirL = max(luminance(aR, aG, aB), 1e-6)
++        let aDir = (aR / aDirL, aG / aDirL, aB / aDirL)
+ 
+         var linSat = [Double](repeating: 0, count: pixelCount * 3)
+         for p in 0..<pixelCount {
+             let o = p * 3
+-            let mr = 0.90 * lin[o] + 0.10 * meanR
+-            let mg = 0.90 * lin[o + 1] + 0.10 * meanG
+-            let mb = 0.90 * lin[o + 2] + 0.10 * meanB
++            let r = lin[o], g = lin[o+1], b = lin[o+2]
++            let mx = max(r, max(g, b)), mn = min(r, min(g, b))
++            let satScore = mx > 0 ? (mx - mn) / (mx + 1e-6) : 0
++            // Low-saturation (grey/black wire-fence) areas borrow the cover's main hue direction;
++            // vivid areas keep their own hue.
++            let t = smoothstep(0.14, 0.48, satScore)
++            let localW = 0.12 + (0.92 - 0.12) * t
++            let lum = max(luminance(r, g, b), 1e-6)
++            let dR = localW * (r / lum) + (1.0 - localW) * aDir.0
++            let dG = localW * (g / lum) + (1.0 - localW) * aDir.1
++            let dB = localW * (b / lum) + (1.0 - localW) * aDir.2
++            let norm = max(luminance(dR, dG, dB), 1e-5)
++            let mr = dR / norm * lum, mg = dG / norm * lum, mb = dB / norm * lum
+             let lm = luminance(mr, mg, mb)
+-            let sr = max(lm + 1.16 * (mr - lm), 0)
+-            let sg = max(lm + 1.16 * (mg - lm), 0)
+-            let sb = max(lm + 1.16 * (mb - lm), 0)
++            let sr = max(lm + 1.28 * (mr - lm), 0)
++            let sg = max(lm + 1.28 * (mg - lm), 0)
++            let sb = max(lm + 1.28 * (mb - lm), 0)
+             let l0 = luminance(sr, sg, sb) + 1e-6
+             let inv = 1.0 / (1.0 + 3.1 * l0)
+-            linSat[o] = sr * inv
+-            linSat[o + 1] = sg * inv
+-            linSat[o + 2] = sb * inv
++            linSat[o] = sr * inv; linSat[o+1] = sg * inv; linSat[o+2] = sb * inv
+         }
+ 
+-        // 5. Smooth luminance envelopes (row-only) and horizontal lcap profile.
+-        var envRow = [Double](repeating: 0, count: h)
++        // Smooth luminance envelope (no cliff, no dark plateau, no capRowDip pit)
++        let lTop = 0.028, lMid = 0.064, lBot = 0.033
+         var targetRow = [Double](repeating: 0, count: h)
+         for y in 0..<h {
+             let yr = (Double(y) + 0.5) / k
+-            var env = 0.92 - 0.42 * smoothstep(coverBottom - 120, coverBottom + 250, yr)
+-                + 0.03 * smoothstep(coverBottom + 350, coverBottom + 850, yr)
+-            env *= (1.0 - 0.26 * (1.0 - smoothstep(40, 250, yr)))
+-            envRow[y] = env
+-            var tl = 0.0195 + 0.062 * smoothstep(coverTop - 120, coverTop + 140, yr)
+-                * (1.0 - smoothstep(coverBottom - 120, coverBottom + 60, yr))
+-            tl *= (1.0 - 0.32 * (1.0 - smoothstep(40, 240, yr)))
++            let toMid = smoothstep(0, coverTop + 220, yr)
++            let toBot = smoothstep(coverBottom - 180, refW * 2.05, yr)
++            let upper = lTop + (lMid - lTop) * toMid
++            var tl = upper + (lBot - upper) * toBot
++            tl *= (1.0 - 0.24 * (1.0 - smoothstep(40, 250, yr)))
+             targetRow[y] = tl
+         }
+-        var capRowDip = [Double](repeating: 0, count: h)
+-        for y in 0..<h {
+-            let yr = (Double(y) + 0.5) / k
+-            capRowDip[y] = 0.24 * smoothstep(coverBottom + 210, coverBottom + 520, yr)
+-        }
+-        var hGaussX = [Double](repeating: 0, count: w)
+-        for x in 0..<w {
+-            let xr = (Double(x) + 0.5) / k
+-            let dx = (xr - 0.3393 * refW) / (0.2714 * refW)
+-            hGaussX[x] = exp(-0.5 * dx * dx)
+-        }
+ 
+         var linE = [Double](repeating: 0, count: pixelCount * 3)
+         var lumE = [Double](repeating: 0, count: pixelCount)
+         for y in 0..<h {
+-            let env = envRow[y]
+-            let row = y * w
+             for x in 0..<w {
+-                let o = (row + x) * 3
+-                let r = linSat[o] * env
+-                let g = linSat[o + 1] * env
+-                let b = linSat[o + 2] * env
+-                linE[o] = r; linE[o + 1] = g; linE[o + 2] = b
+-                lumE[row + x] = luminance(r, g, b)
++                let o = (y * w + x) * 3
++                let r = linSat[o], g = linSat[o+1], b = linSat[o+2]
++                linE[o] = r; linE[o+1] = g; linE[o+2] = b
++                lumE[y * w + x] = luminance(r, g, b)
+             }
+         }
+ 
+-        // 6. Smooth luminance field via 8x8 block average + Gaussian on small grid.
+         let block = 8
+-        let gw = max(8, w / block)
+-        let gh = max(8, h / block)
++        let gw = max(8, w / block), gh = max(8, h / block)
+         var grid = [Double](repeating: 0, count: gw * gh)
+         for gy in 0..<gh {
+-            let y0 = gy * block
+-            let y1 = min(h, y0 + block)
++            let y0 = gy * block, y1 = min(h, y0 + block)
+             for gx in 0..<gw {
+-                let x0 = gx * block
+-                let x1 = min(w, x0 + block)
++                let x0 = gx * block, x1 = min(w, x0 + block)
+                 var s = 0.0
+-                for yy in y0..<y1 {
+-                    for xx in x0..<x1 { s += lumE[yy * w + xx] }
+-                }
++                for yy in y0..<y1 { for xx in x0..<x1 { s += lumE[yy * w + xx] } }
+                 grid[gy * gw + gx] = s / Double(max(1, (y1 - y0) * (x1 - x0)))
+             }
+         }
+         let gridBlur = separableBlur(grid, width: gw, height: gh, channels: 1,
+-                                     sigmaX: 0.10178 * Double(gw),
+-                                     sigmaY: 0.10178 * Double(gw))
++                                     sigmaX: 0.16 * Double(gw), sigmaY: 0.16 * Double(gw))
+ 
+-        // 7. Local contrast lift to target_L + power-law soft knee + sRGB encode.
+         var outBytes = [UInt8](repeating: 255, count: pixelCount * 4)
+-        var bottomSR = 0.0, bottomSG = 0.0, bottomSB = 0.0
+-        var bottomCount = 0
+-        let bottomStartY = Int(Double(h) * 0.9)
+-
++        var bR = 0.0, bG = 0.0, bB = 0.0, bN = 0
+         for y in 0..<h {
+             let targetL = targetRow[y]
+-            let capDip = capRowDip[y]
+             let gyPos = (Double(y) + 0.5) / Double(block) - 0.5
+-            let gy0f = floor(gyPos)
+-            let fy = gyPos - gy0f
+-            let gyA = min(max(Int(gy0f), 0), gh - 1)
+-            let gyB = min(gyA + 1, gh - 1)
+-            let rowOut = y * w
+-
++            let fy = gyPos - floor(gyPos)
++            let gyA = min(max(Int(floor(gyPos)), 0), gh - 1), gyB = min(gyA + 1, gh - 1)
+             for x in 0..<w {
+                 let gxPos = (Double(x) + 0.5) / Double(block) - 0.5
+-                let gx0f = floor(gxPos)
+-                let fx = gxPos - gx0f
+-                let gxA = min(max(Int(gx0f), 0), gw - 1)
+-                let gxB = min(gxA + 1, gw - 1)
+-                let l00 = gridBlur[gyA * gw + gxA]
+-                let l10 = gridBlur[gyA * gw + gxB]
+-                let l01 = gridBlur[gyB * gw + gxA]
+-                let l11 = gridBlur[gyB * gw + gxB]
+-                let lSmooth = l00 * (1 - fx) * (1 - fy) + l10 * fx * (1 - fy)
+-                    + l01 * (1 - fx) * fy + l11 * fx * fy
+-
+-                let idx = rowOut + x
+-                let o = idx * 3
+-                let r = linE[o], g = linE[o + 1], b = linE[o + 2]
++                let fx = gxPos - floor(gxPos)
++                let gxA = min(max(Int(floor(gxPos)), 0), gw - 1), gxB = min(gxA + 1, gw - 1)
++                let l00 = gridBlur[gyA * gw + gxA], l10 = gridBlur[gyA * gw + gxB]
++                let l01 = gridBlur[gyB * gw + gxA], l11 = gridBlur[gyB * gw + gxB]
++                let lSmooth = l00*(1-fx)*(1-fy) + l10*fx*(1-fy) + l01*(1-fx)*fy + l11*fx*fy
++
++                let idx = y * w + x, o = idx * 3
++                let r = linE[o], g = linE[o+1], b = linE[o+2]
+                 let lum = luminance(r, g, b)
+-                let lDenom = lum + 1e-7
+-                let ratio = (lum + 1e-7) / (lSmooth + 1e-5)
+-                let lNew = targetL * pow(ratio, 0.78)
+-
+-                let lcap = targetL * 2.05 * (1.0 - capDip * hGaussX[x])
+-                let knee = 0.70 * lcap
+-                let span = max(lcap - knee, 1e-5)
+-                let lOut: Double
+-                if lNew <= knee {
+-                    lOut = lNew
+-                } else {
+-                    lOut = knee + span * pow((lNew - knee) / span, 0.42)
+-                }
+-                let gain = lOut / lDenom
+-                let sr = linearToSrgb(r * gain)
+-                let sg = linearToSrgb(g * gain)
+-                let sb = linearToSrgb(b * gain)
+-
+-                // Deterministic sub-LSB dither to prevent OLED gradient banding.
++                let ratio = (lum + 1e-6) / (lSmooth + 1e-5)
++                let lNew = targetL * pow(ratio, 0.62)
++                let lcap = targetL * 2.2
++                let knee = 0.68 * lcap, span = max(lcap - knee, 1e-5)
++                let lOut = lNew <= knee ? lNew : knee + span * pow((lNew - knee)/span, 0.42)
++                let gain = lOut / max(lum, 1e-7)
++                let sr = linearToSrgb(r * gain), sg = linearToSrgb(g * gain), sb = linearToSrgb(b * gain)
+                 let hash = (idx &* 2654435761) & 1023
+                 let dither = (Double(hash) / 1023.0 - 0.5) * (0.8 / 255.0)
+                 let br = min(255, max(0, Int((Double(sr) + dither) * 255.0 + 0.5)))
+                 let bgc = min(255, max(0, Int((Double(sg) + dither) * 255.0 + 0.5)))
+                 let bb = min(255, max(0, Int((Double(sb) + dither) * 255.0 + 0.5)))
+                 let bo = idx * 4
+-                outBytes[bo] = UInt8(br)
+-                outBytes[bo + 1] = UInt8(bgc)
+-                outBytes[bo + 2] = UInt8(bb)
+-                outBytes[bo + 3] = 255
+-                if y >= bottomStartY {
+-                    bottomSR += Double(br) / 255.0
+-                    bottomSG += Double(bgc) / 255.0
+-                    bottomSB += Double(bb) / 255.0
+-                    bottomCount += 1
++                outBytes[bo] = UInt8(br); outBytes[bo+1] = UInt8(bgc); outBytes[bo+2] = UInt8(bb); outBytes[bo+3] = 255
++                if y >= Int(Double(h) * 0.9) {
++                    bR += Double(br)/255.0; bG += Double(bgc)/255.0; bB += Double(bb)/255.0; bN += 1
+                 }
+             }
+         }
+-
+-        let countD = Double(max(1, bottomCount))
+         guard let ctx = outBytes.withUnsafeMutableBytes({ raw -> CGContext? in
+             guard let base = raw.baseAddress else { return nil }
+-            return CGContext(data: base, width: w, height: h,
+-                             bitsPerComponent: 8, bytesPerRow: w * 4,
++            return CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                              space: colorSpace,
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+         }), let image = ctx.makeImage() else { return nil }
+-
+-        return AlbumPosterBackgroundResult(image: image,
+-                                           bottomRed: bottomSR / countD,
+-                                           bottomGreen: bottomSG / countD,
+-                                           bottomBlue: bottomSB / countD)
++        let n = Double(max(bN, 1))
++        return AlbumPosterBackgroundResult(image: image, bottomRed: bR/n, bottomGreen: bG/n, bottomBlue: bB/n)
+     }
+ }
+ 
