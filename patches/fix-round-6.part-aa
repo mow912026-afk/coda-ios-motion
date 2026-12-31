@@ -1,0 +1,628 @@
+diff --git a/Sources/Coda/Core/Models/SongComment.swift b/Sources/Coda/Core/Models/SongComment.swift
+index cdc70d5f53f9544d15de225358735261544d4d9e..c8668c677b57a41e5be013b720e0fed0bba24460 100644
+--- a/Sources/Coda/Core/Models/SongComment.swift
++++ b/Sources/Coda/Core/Models/SongComment.swift
+@@ -49,8 +49,13 @@ struct SongCommentsPage: Decodable {
+     let total: Int?
+     let more: Bool?
+     let hasMore: Bool?
++    /// Set by the adapter when an empty hot page was backfilled from latest.
++    /// Optional so existing payloads (and contract tests) decode unchanged.
++    let usedLatestFallback: Bool?
+ 
+-    private enum CodingKeys: String, CodingKey { case comments, hotComments, total, more, hasMore }
++    private enum CodingKeys: String, CodingKey {
++        case comments, hotComments, total, more, hasMore, usedLatestFallback
++    }
+ 
+     init(from decoder: Decoder) throws {
+         let c = try decoder.container(keyedBy: CodingKeys.self)
+@@ -59,6 +64,7 @@ struct SongCommentsPage: Decodable {
+         total = try c.decodeIfPresent(Int.self, forKey: .total)
+         more = try c.decodeIfPresent(Bool.self, forKey: .more)
+         hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore)
++        usedLatestFallback = try c.decodeIfPresent(Bool.self, forKey: .usedLatestFallback)
+     }
+ 
+     func items(for sort: SongCommentSort) -> [SongComment] {
+diff --git a/Sources/Coda/Core/MotionCover/MotionBackgroundResolverV2.swift b/Sources/Coda/Core/MotionCover/MotionBackgroundResolverV2.swift
+index ac274410c3079b24069dec3d24b20e6e6fbc1ef7..f85690dd5b1f0e78b9d103da9d3c12c49c96c21b 100644
+--- a/Sources/Coda/Core/MotionCover/MotionBackgroundResolverV2.swift
++++ b/Sources/Coda/Core/MotionCover/MotionBackgroundResolverV2.swift
+@@ -103,7 +103,7 @@ actor V2ExtraCoverStore {
+         return fileURL
+     }
+ 
+-    func video(source: ExtraMotionSource, query: MotionTrackQuery) async -> URL? {
++    func video(source: ExtraMotionSource, query: MotionTrackQuery, isPrefetch: Bool = false) async -> URL? {
+         if let hit = cached(source: source, query: query) { return hit }
+         let key = source.rawValue + "|" + query.trackKey
+         let now = Date().timeIntervalSince1970
+@@ -114,7 +114,7 @@ actor V2ExtraCoverStore {
+         if let existing = inflight[key] { return await existing.value }
+         let task = Task { [weak self] () -> URL? in
+             guard let self else { return nil }
+-            return await self.performLookup(source: source, query: query)
++            return await self.performLookup(source: source, query: query, isPrefetch: isPrefetch)
+         }
+         inflight[key] = task
+         let result = await task.value
+@@ -124,7 +124,7 @@ actor V2ExtraCoverStore {
+ 
+     // MARK: - Lookup + download
+ 
+-    private func performLookup(source: ExtraMotionSource, query: MotionTrackQuery) async -> URL? {
++    private func performLookup(source: ExtraMotionSource, query: MotionTrackQuery, isPrefetch: Bool) async -> URL? {
+         let key = source.rawValue + "|" + query.trackKey
+         let now = Date().timeIntervalSince1970
+ 
+@@ -134,7 +134,8 @@ actor V2ExtraCoverStore {
+             do {
+                 urls = try await NcmMotionClientV2.shared.videoURLs(for: query)
+             } catch {
+-                memoryFailures[key] = now
++                // A failed prefetch must not suppress the real play attempt.
++                if !isPrefetch { memoryFailures[key] = now }
+                 return nil
+             }
+             guard !urls.isEmpty else {
+@@ -143,24 +144,24 @@ actor V2ExtraCoverStore {
+                 return nil
+             }
+             let candidates = urls.map { MotionDownloadCandidate(fileName: "ncm_\(query.fileToken).mp4", urls: [$0]) }
+-            return await downloadFirst(candidates, key: key, query: query)
++            return await downloadFirst(candidates, key: key, query: query, isPrefetch: isPrefetch)
+         case .qq:
+             let outcome = await QQMotionClientV2.lookup(for: query)
+             switch outcome {
+             case .candidates(let candidates):
+-                return await downloadFirst(candidates, key: key, query: query)
++                return await downloadFirst(candidates, key: key, query: query, isPrefetch: isPrefetch)
+             case .empty:
+                 misses[key] = now
+                 saveIndex()
+                 return nil
+             case .failed:
+-                memoryFailures[key] = now
++                if !isPrefetch { memoryFailures[key] = now }
+                 return nil
+             }
+         }
+     }
+ 
+-    private func downloadFirst(_ candidates: [MotionDownloadCandidate], key: String, query: MotionTrackQuery) async -> URL? {
++    private func downloadFirst(_ candidates: [MotionDownloadCandidate], key: String, query: MotionTrackQuery, isPrefetch: Bool) async -> URL? {
+         let fm = FileManager.default
+         try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+ 
+@@ -204,7 +205,8 @@ actor V2ExtraCoverStore {
+ 
+         // Downloaded URLs were found, but none downloaded cleanly (expired
+         // links or slow network): short in-memory retry only, no long disk miss.
+-        memoryFailures[key] = Date().timeIntervalSince1970
++        // A prefetch failure stays out of the negative cache entirely.
++        if !isPrefetch { memoryFailures[key] = Date().timeIntervalSince1970 }
+         return nil
+     }
+ 
+@@ -313,7 +315,7 @@ enum MotionBackgroundResolverV2 {
+         return nil
+     }
+ 
+-    static func video(for track: Track) async -> URL? {
++    static func video(for track: Track, isPrefetch: Bool = false) async -> URL? {
+         let flags = currentFlags()
+         let query = MotionTrackQuery(track: track)
+         let order = preferredOrder(providerRaw: query.providerRaw, flags: flags)
+@@ -353,9 +355,9 @@ enum MotionBackgroundResolverV2 {
+                     case .am:
+                         found = await MotionCoverStore.shared.video(for: track)
+                     case .ncm:
+-                        found = await V2ExtraCoverStore.shared.video(source: .ncm, query: query)
++                        found = await V2ExtraCoverStore.shared.video(source: .ncm, query: query, isPrefetch: isPrefetch)
+                     case .qq:
+-                        found = await V2ExtraCoverStore.shared.video(source: .qq, query: query)
++                        found = await V2ExtraCoverStore.shared.video(source: .qq, query: query, isPrefetch: isPrefetch)
+                     }
+ 
+                     guard let found else { return }
+diff --git a/Sources/Coda/Core/MotionCover/MotionHandoffReducer.swift b/Sources/Coda/Core/MotionCover/MotionHandoffReducer.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..c08124119badf7d47f53490be5f0cf2f90ae81a7
+--- /dev/null
++++ b/Sources/Coda/Core/MotionCover/MotionHandoffReducer.swift
+@@ -0,0 +1,146 @@
++import Foundation
++
++/// Pure decision core for the motion-cover handoff (Build 8, plan C). No UIKit
++/// and no real timing: `reduce` returns the effects the shell must run (a
++/// lookup, a timer, a dissolve). Keeping it pure makes the tricky edges —
++/// A→B→A, same-URL continuation, hold-vs-static, first-frame timeout, close —
++/// unit-testable without a device.
++struct MotionHandoffReducer {
++    enum Phase: Equatable {
++        /// No motion on screen; the still cover shows.
++        case staticCover
++        /// A video is on screen and stable.
++        case showing
++        /// The old video stays on screen while the new one is fetched/decoded,
++        /// bounded by a short grace window.
++        case holding
++        /// The new video is fading in over the old (or over the still cover).
++        case dissolving
++    }
++
++    enum Event: Equatable {
++        case select(trackID: Int?, cachedURL: URL?, prefetchInFlight: Bool)
++        case resolved(trackID: Int, url: URL)
++        case firstFrame(url: URL)
++        case holdExpired
++        case firstFrameTimeout
++        case dissolveFinished
++        case closed
++    }
++
++    enum Effect: Equatable {
++        case lookup(trackID: Int)
++        case startHold(seconds: Double)
++        case cancelHold
++        case startFirstFrameTimeout(seconds: Double)
++        case cancelFirstFrameTimeout
++        case beginDissolve(seconds: Double)
++        case promoteIncoming
++        case clearIncoming
++        case stopAll
++    }
++
++    struct State: Equatable {
++        var currentTrackID: Int?
++        var displayedURL: URL?
++        var incomingURL: URL?
++        var incomingReady = false
++        var phase: Phase = .staticCover
++
++        /// The display predicate: is there motion on screen right now? This —
++        /// not a per-track readiness — drives the still cover and the fluid
++        /// background, so a held old video keeps the page immersive.
++        var screenHasMotion: Bool {
++            displayedURL != nil || (phase == .dissolving && incomingURL != nil)
++        }
++    }
++
++    /// Grace window for a held old video. Only cached / prefetch-in-flight
++    /// tracks hold at all; an uncached fetch (1.4–2.5s measured) goes static at
++    /// once instead of hanging the old cover then flipping twice.
++    static let holdSeconds: Double = 0.6
++    static let firstFrameSeconds: Double = 1.0
++    static let dissolveSeconds: Double = 0.45
++
++    static func reduce(_ state: inout State, _ event: Event) -> [Effect] {
++        switch event {
++        case let .select(trackID, cachedURL, prefetchInFlight):
++            // Re-selecting the track already on screen changes nothing.
++            if trackID == state.currentTrackID, state.displayedURL != nil, state.phase != .staticCover {
++                return []
++            }
++            state.currentTrackID = trackID
++            // Any pending incoming belonged to the previous target (A→B→A).
++            state.incomingURL = nil
++            state.incomingReady = false
++            guard let trackID else {
++                state.displayedURL = nil
++                state.phase = .staticCover
++                return [.stopAll]
++            }
++            // The same video continues across tracks of one album: bookkeeping only.
++            if let cachedURL, cachedURL == state.displayedURL {
++                state.phase = .showing
++                return []
++            }
++            let canHold = (cachedURL != nil || prefetchInFlight) && state.displayedURL != nil
++            if canHold {
++                state.phase = .holding
++                return [.lookup(trackID: trackID), .startHold(seconds: holdSeconds)]
++            }
++            state.displayedURL = nil
++            state.phase = .staticCover
++            return [.lookup(trackID: trackID)]
++
++        case let .resolved(trackID, url):
++            guard trackID == state.currentTrackID else { return [] }
++            if url == state.displayedURL {
++                state.incomingURL = nil
++                state.incomingReady = false
++                state.phase = .showing
++                return []
++            }
++            state.incomingURL = url
++            state.incomingReady = false
++            return [.startFirstFrameTimeout(seconds: firstFrameSeconds)]
++
++        case let .firstFrame(url):
++            guard url == state.incomingURL else { return [] }
++            state.incomingReady = true
++            state.phase = .dissolving
++            return [.beginDissolve(seconds: dissolveSeconds), .cancelHold, .cancelFirstFrameTimeout]
++
++        case .holdExpired:
++            guard state.phase == .holding else { return [] }
++            // Grace over and the new frame is not ready: drop the old video to
++            // the still cover; the pending incoming still fades in when ready.
++            state.displayedURL = nil
++            state.phase = .staticCover
++            return [.cancelHold]
++
++        case .firstFrameTimeout:
++            guard state.incomingURL != nil, !state.incomingReady else { return [] }
++            state.incomingURL = nil
++            state.incomingReady = false
++            state.displayedURL = nil
++            state.phase = .staticCover
++            return [.clearIncoming, .cancelHold]
++
++        case .dissolveFinished:
++            guard state.phase == .dissolving, let url = state.incomingURL else { return [] }
++            state.displayedURL = url
++            state.incomingURL = nil
++            state.incomingReady = false
++            state.phase = .showing
++            return [.promoteIncoming]
++
++        case .closed:
++            // The page animates away with the current cover kept in place, but a
++            // pending incoming must not survive to swap in behind the user.
++            state.incomingURL = nil
++            state.incomingReady = false
++            state.phase = state.displayedURL != nil ? .showing : .staticCover
++            return [.cancelHold, .cancelFirstFrameTimeout, .clearIncoming]
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/Sources/Coda/Core/Player/SongCommentsStore.swift b/Sources/Coda/Core/Player/SongCommentsStore.swift
+index 742ab410614ef0639893f26fc14d388cfef6a7ac..d9a6485f027fa5d8ea5d98a63afdde452192012d 100644
+--- a/Sources/Coda/Core/Player/SongCommentsStore.swift
++++ b/Sources/Coda/Core/Player/SongCommentsStore.swift
+@@ -13,6 +13,9 @@ final class SongCommentsStore: ObservableObject {
+     /// The platform whose comments are shown.
+     @Published private(set) var provider: MusicProvider
+     @Published private(set) var sort: SongCommentSort = .hot
++    /// The hot tab was backfilled from latest because the platform returned no
++    /// hot comments; the UI shows a one-line note so it is not passed off as hot.
++    @Published private(set) var usedLatestFallback = false
+     @Published private(set) var comments: [SongComment] = []
+     @Published private(set) var isLoading = false
+     @Published private(set) var isLoadingMore = false
+@@ -169,6 +172,7 @@ final class SongCommentsStore: ObservableObject {
+         offset = 0
+         before = 0
+         hasMore = false
++        usedLatestFallback = false
+     }
+ 
+     func loadMore() async {
+@@ -196,6 +200,7 @@ final class SongCommentsStore: ObservableObject {
+         // Deep pagination uses the last comment's server timestamp.
+         before = offset >= 5000 ? (incoming.last?.time ?? before) : 0
+         hasMore = !unique.isEmpty && (page.more ?? page.hasMore ?? (incoming.count >= 20))
++        if page.usedLatestFallback == true { usedLatestFallback = true }
+     }
+ 
+     func toggleLike(_ comment: SongComment) async {
+diff --git a/Sources/Coda/Core/Plugins/ScriptPlatform+Capabilities.swift b/Sources/Coda/Core/Plugins/ScriptPlatform+Capabilities.swift
+index 3b0747659b50222f459d4b48240f6ef260798a68..48fc51b4058dcb37afeac4efd08aba65930d5b05 100644
+--- a/Sources/Coda/Core/Plugins/ScriptPlatform+Capabilities.swift
++++ b/Sources/Coda/Core/Plugins/ScriptPlatform+Capabilities.swift
+@@ -395,10 +395,35 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
+             }
+         }
+         let comments = mapped(value["comments"])
+-        return try PlatformCatalogStore.decode(SongCommentsPage.self, [
+-            "comments": comments, "hotComments": value["hotComments"].map(mapped) ?? (sort == .hot ? comments : []),
+-            "total": value["total"]?.int ?? comments.count, "more": value["hasMore"]?.bool ?? false,
+-        ])
++        var hotComments = value["hotComments"].map(mapped) ?? (sort == .hot ? comments : [])
++        var more = value["hasMore"]?.bool ?? false
++        var usedLatestFallback = false
++        // NetEase's hot endpoint can return an empty hotComments while the song
++        // has plenty of fresh comments. Only on the first hot page, fall back to
++        // the latest page so the tab is not silently empty, and mark it so the UI
++        // can say so. Never on loadMore (offset/before > 0): that would splice
++        // page 1 of latest into the middle of hot.
++        if sort == .hot, offset == 0, before == 0, hotComments.isEmpty {
++            var fallback = comments
++            if fallback.isEmpty {
++                let latestValue = try? await call("coda.comments@1", "getComments", PluginModels.json(song),
++                                                  .string(SongCommentSort.latest.rawValue),
++                                                  .number(0), .number(Double(limit)), .number(0))
++                fallback = mapped(latestValue?["comments"])
++            }
++            if !fallback.isEmpty {
++                hotComments = fallback
++                more = false
++                usedLatestFallback = true
++                RunLog.info(.playback, "评论热门为空，回填最新第 1 页")
++            }
++        }
++        var payload: [String: Any] = [
++            "comments": comments, "hotComments": hotComments,
++            "total": value["total"]?.int ?? comments.count, "more": more,
++        ]
++        if usedLatestFallback { payload["usedLatestFallback"] = true }
++        return try PlatformCatalogStore.decode(SongCommentsPage.self, payload)
+     }
+ 
+     func likeComment(trackID: Int, commentID: Int, like: Bool) async throws {
+diff --git a/Sources/Coda/Features/Detail/AlbumDetailView.swift b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+index cca67bb9c1783390f6f46759a1d15c9ea2989cbe..0829811cab7f8794755a1a826000642cf70d4ed6 100644
+--- a/Sources/Coda/Features/Detail/AlbumDetailView.swift
++++ b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+@@ -16,6 +16,8 @@ struct AlbumDetailView: View {
+     @State private var authentication: String?
+     @State private var filter = ""
+     @State private var searchFocused = false
++    @State private var searchScrollRequest: SongCollectionScrollRequest?
++    @State private var searchScrollNonce = 0
+     @State private var isSubscribing = false
+     @ObservedObject private var downloads = DownloadManager.shared
+ 
+@@ -84,7 +86,7 @@ struct AlbumDetailView: View {
+     private var onlineContent: some View {
+         Group {
+             if let album {
+-                SongCollectionSplitPage {
++                SongCollectionSplitPage(scrollToRow: searchScrollRequest) {
+                     albumHeader(album)
+                 } content: {
+                     if !tracks.isEmpty {
+@@ -137,10 +139,25 @@ struct AlbumDetailView: View {
+             }
+         }
+         .loadingCrossfade(album == nil && isLoading)
+-        .musicLibraryArtworkBackground(album?.picUrl)
++        .musicLibraryArtworkBackground(album?.picUrl, style: immersiveBackgroundStyle)
+         .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
+         #if os(iOS)
+         .navigationBarTitleDisplayMode(.inline)
++        .modifier(AlbumImmersiveTopInset(enabled: phoneLayout.isEnabled))
++        .onChange(of: searchFocused) { focused in
++            // The search bar sits below a tall cover; bring it above the keyboard.
++            guard focused, phoneLayout.isEnabled else { return }
++            searchScrollNonce += 1
++            searchScrollRequest = SongCollectionScrollRequest(rowID: "albumImmersiveSearch", nonce: searchScrollNonce)
++        }
++        #endif
++    }
++
++    private var immersiveBackgroundStyle: DetailArtworkBackground.Style {
++        #if os(iOS)
++        return phoneLayout.isEnabled ? .immersive : .styleA
++        #else
++        return .styleA
+         #endif
+     }
+ 
+@@ -211,61 +228,91 @@ struct AlbumDetailView: View {
+         .album(album, id: albumID, tracks: tracks, provider: provider)
+     }
+ 
++    private func albumMetadataText(_ album: AlbumDetail) -> String {
++        album.publishTime > 0
++            ? "\(tracks.count) 首歌曲 · \(totalDuration) · \(Formatters.date(fromMS: album.publishTime))"
++            : "\(tracks.count) 首歌曲 · \(totalDuration)"
++    }
++
+     @ViewBuilder
+     private func albumHeader(_ album: AlbumDetail) -> some View {
++        let metadata = albumMetadataText(album)
++        #if os(iOS)
++        if phoneLayout.isEnabled {
++            AlbumImmersiveHeader(
++                artworkURL: album.picUrl, title: album.name,
++                subtitle: album.artist?.name ?? String(localized: "专辑"),
++                avatarURL: album.artist?.picUrl, metadataText: metadata,
++                filter: $filter, searchFocused: $searchFocused,
++                searchPlaceholder: String(localized: "在专辑中搜索")
++            ) { albumActions(album) }
++            .sheet(isPresented: $showFullDescription) { descriptionSheet(album) }
++        } else {
++            legacyAlbumHeader(album, metadata: metadata)
++        }
++        #else
++        legacyAlbumHeader(album, metadata: metadata)
++        #endif
++    }
++
++    private func legacyAlbumHeader(_ album: AlbumDetail, metadata: String) -> some View {
+         PlaylistHeader(
+             artworkURL: album.picUrl, title: album.name,
+             subtitle: album.artist?.name ?? String(localized: "专辑"),
+-            avatarURL: album.artist?.picUrl,
+-            metadataText: album.publishTime > 0 ? "\(tracks.count) 首歌曲 · \(totalDuration) · \(Formatters.date(fromMS: album.publishTime))" : "\(tracks.count) 首歌曲 · \(totalDuration)",
++            avatarURL: album.artist?.picUrl, metadataText: metadata,
+             filter: $filter, searchFocused: $searchFocused,
+             searchPlaceholder: String(localized: "在专辑中搜索")
++        ) { albumActions(album) }
++        .sheet(isPresented: $showFullDescription) { descriptionSheet(album) }
++    }
++
++    @ViewBuilder
++    private func albumActions(_ album: AlbumDetail) -> some View {
++        PlaylistPrimaryActions(
++            isSaved: isSubscribed, canSave: provider.supports(.collectionAlbums) && account.isLoggedIn(on: provider) && !isLoading,
++            canPlay: !displayedTracks.isEmpty, isSaving: isSubscribing,
++            onToggleSaved: toggleSubscribe,
++            onPlayAll: {
++                player.play(tracks: displayedTracks, source: .album(albumID),
++                            context: .album(id: albumID, name: album.name))
++            },
++            saveAccessibilityLabel: isSubscribed ? String(localized: "取消收藏专辑") : String(localized: "收藏专辑"),
++            saveAccessibilityIdentifier: "albumSubscribe"
+         ) {
+-            PlaylistPrimaryActions(
+-                isSaved: isSubscribed, canSave: provider.supports(.collectionAlbums) && account.isLoggedIn(on: provider) && !isLoading,
+-                canPlay: !displayedTracks.isEmpty, isSaving: isSubscribing,
+-                onToggleSaved: toggleSubscribe,
+-                onPlayAll: {
+-                    player.play(tracks: displayedTracks, source: .album(albumID),
+-                                context: .album(id: albumID, name: album.name))
+-                },
+-                saveAccessibilityLabel: isSubscribed ? String(localized: "取消收藏专辑") : String(localized: "收藏专辑"),
+-                saveAccessibilityIdentifier: "albumSubscribe"
+-            ) {
+-                Menu {
+-                    if let artist = album.artist {
+-                        NavigationLink(value: Destination.artist(artist.id)) {
+-                            Label("查看歌手", systemImage: "person.fill")
+-                        }
+-                    }
+-                    if let description = album.description, !description.isEmpty {
+-                        Button { showFullDescription = true } label: {
+-                            Label("专辑简介", systemImage: "text.alignleft")
+-                        }
++            Menu {
++                if let artist = album.artist {
++                    NavigationLink(value: Destination.artist(artist.id)) {
++                        Label("查看歌手", systemImage: "person.fill")
+                     }
+-                    PlatformPageMenu(page: page(album), replace: replaceDestination)
+-                    DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)",
+-                                             name: album.name, menuPresentation: true)
+-                } label: { PlaylistMoreLabel() }
+-                .preparesPlatforms(of: page(album))
+-                .accessibilityLabel("更多操作")
+-                .accessibilityIdentifier("albumMoreActions")
+-            }
+-        }
+-        .sheet(isPresented: $showFullDescription) {
+-            NavigationStack {
+-                ScenePreservingScrollView {
+-                    Text(album.description ?? "").padding(Theme.Spacing.phonePage)
+                 }
+-                .navigationTitle("专辑简介")
+-                #if os(iOS)
+-                .navigationBarTitleDisplayMode(.inline)
+-                #endif
+-                .toolbar {
+-                    ToolbarItem(placement: .confirmationAction) {
+-                        Button("完成") { showFullDescription = false }
++                if let description = album.description, !description.isEmpty {
++                    Button { showFullDescription = true } label: {
++                        Label("专辑简介", systemImage: "text.alignleft")
+                     }
+                 }
++                PlatformPageMenu(page: page(album), replace: replaceDestination)
++                DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)",
++                                         name: album.name, menuPresentation: true)
++            } label: { PlaylistMoreLabel() }
++            .preparesPlatforms(of: page(album))
++            .accessibilityLabel("更多操作")
++            .accessibilityIdentifier("albumMoreActions")
++        }
++    }
++
++    private func descriptionSheet(_ album: AlbumDetail) -> some View {
++        NavigationStack {
++            ScenePreservingScrollView {
++                Text(album.description ?? "").padding(Theme.Spacing.phonePage)
++            }
++            .navigationTitle("专辑简介")
++            #if os(iOS)
++            .navigationBarTitleDisplayMode(.inline)
++            #endif
++            .toolbar {
++                ToolbarItem(placement: .confirmationAction) {
++                    Button("完成") { showFullDescription = false }
++                }
+             }
+         }
+     }
+@@ -296,7 +343,22 @@ struct AlbumDetailView: View {
+         }
+     }
+ 
++    @ViewBuilder
+     private var loadingHeader: some View {
++        #if os(iOS)
++        if phoneLayout.isEnabled {
++            // Match the immersive layout so loading does not jump from a small
++            // centered cover to a full-bleed one.
++            AlbumImmersiveHeader(
++                artworkURL: nil, title: "", subtitle: "", avatarURL: nil,
++                metadataText: "", filter: $filter, searchFocused: $searchFocused,
++                isLoading: true
++            ) { Color.clear.frame(height: Theme.Layout.controlHeight) }
++        } else {
++            MusicLibraryHeaderSkeleton()
++        }
++        #else
+         MusicLibraryHeaderSkeleton()
++        #endif
+     }
+ }
+diff --git a/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift b/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe42138dd1fec7474ded240a4c55cd2ca496fb4b
+--- /dev/null
++++ b/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
+@@ -0,0 +1,175 @@
++#if os(iOS)
++import SwiftUI
++
++/// Album page immersive header (Build 8, style B+): a full-bleed 1:1 cover that
++/// melts into the page's OKLCH surface, the title on a measured solid zone, and
++/// search + actions below on the surface. iOS-only and album-only — the shared
++/// `PlaylistHeader` is untouched for every other page, and a narrow Mac window
++/// can never reach this (the caller gates it behind `#if os(iOS)`).
++struct AlbumImmersiveHeader<Actions: View>: View {
++    let artworkURL: String?
++    let title: String
++    let subtitle: String
++    let avatarURL: String?
++    let metadataText: String
++    @Binding var filter: String
++    @Binding var searchFocused: Bool
++    var searchPlaceholder: String = String(localized: "在专辑中搜索")
++    var isLoading = false
++    @ViewBuilder var actions: () -> Actions
++
++    @State private var assets: DetailArtworkAssets?
++    @State private var textBlockHeight: CGFloat = 120
++    @State private var restMinY: CGFloat?
++    @Environment(\.accessibilityReduceMotion) private var reduceMotion
++
++    private var surface: Color { (assets ?? .fallback(dark: true)).immersiveBackground }
++    private var scrimAlpha: Double {
++        DetailArtworkPalette.topScrimAlpha(topLuminance: assets?.topLuminance ?? 0)
++    }
++
++    var body: some View {
++        VStack(spacing: 0) {
++            cover
++            // Actions and search live on the solid surface, below the melt.
++            actions()
++                .padding(.top, Theme.Spacing.component)
++                .padding(.horizontal, Theme.Spacing.phonePage)
++            PlaylistSearchBar(text: $filter, isFocused: $searchFocused, placeholder: searchPlaceholder)
++                .disabled(isLoading)
++                .id("albumImmersiveSearch")
++                .padding(.horizontal, Theme.Spacing.phonePage)
++                .padding(.top, Theme.Spacing.component)
++                .padding(.bottom, Theme.Spacing.small)
++        }
++        .task(id: artworkURL) {
++            guard let url = artworkURL.flatMap(URL.init(string:)) else { return }
++            let provider = DetailArtworkProvider.shared
++            if let cached = await provider.cachedAssets(for: url) { assets = cached; return }
++            if let loaded = await provider.assets(for: url), !Task.isCancelled { assets = loaded }
++        }
++    }
++
++    private var cover: some View {
++        GeometryReader { geo in
++            let width = geo.size.width
++            let minY = geo.frame(in: .global).minY
++            let stretch = reduceMotion ? 0 : min(width * 0.4, max(0, minY - (restMinY ?? minY)))
++            let scale = 1 + stretch / max(1, width)
++            ZStack(alignment: .bottom) {
++                if isLoading {
