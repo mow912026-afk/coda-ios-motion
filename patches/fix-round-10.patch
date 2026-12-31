@@ -1,0 +1,1019 @@
+diff --git a/Sources/Coda/Features/Detail/AlbumDetailView.swift b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+index 59e183a..f5bdb7b 100644
+--- a/Sources/Coda/Features/Detail/AlbumDetailView.swift
++++ b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+@@ -142,8 +142,9 @@ struct AlbumDetailView: View {
+         }
+         .loadingCrossfade(album == nil && isLoading)
+         .musicLibraryArtworkBackground(album?.picUrl, style: immersiveBackgroundStyle,
+-                                       flatBaseOverride: phoneBaseStyle?.color,
+-                                       flatBaseMotionVisible: phoneBaseStyle?.motionVisible ?? false)
++                                       flatBaseOverride: phoneLayout.isEnabled ? nil : phoneBaseStyle?.color,
++                                       flatBaseMotionVisible: false,
++                                       extendedPoster: phoneLayout.isEnabled)
+         .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
+         #if os(iOS)
+         .onPreferenceChange(AlbumImmersiveBaseColorKey.self) { newValue in
+@@ -267,7 +268,7 @@ struct AlbumDetailView: View {
+                 artistID: album.artist?.id,
+                 motionTrack: albumMotionTrack
+             ) { albumImmersiveActions(album) }
+-            .padding(.bottom, -Theme.Spacing.section)
++            .padding(.bottom, -Theme.Spacing.small)
+             .sheet(isPresented: $showFullDescription) { descriptionSheet(album) }
+         } else {
+             legacyAlbumHeader(album, metadata: metadata)
+@@ -403,7 +404,7 @@ struct AlbumDetailView: View {
+                 artworkURL: nil, title: "", subtitle: "", avatarURL: nil,
+                 metadataText: "", isLoading: true
+             ) { Color.clear.frame(height: 46) }
+-            .padding(.bottom, -Theme.Spacing.section)
++            .padding(.bottom, -Theme.Spacing.small)
+         } else {
+             MusicLibraryHeaderSkeleton()
+         }
+ diff --git a/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift b/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
+index c7ab8f8..00394be 100644
+--- a/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
++++ b/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
+@@ -19,12 +19,21 @@ struct AlbumImmersiveBaseColorKey: PreferenceKey {
+     }
+ }
+ 
+-/// Album page A header (iPhone albums only): full-width 3:4 top stage flush to
+-/// screen edges; motion uses the exact Now Playing non-square component (bottom
+-/// melt + base layer + top scrim, default squareCoverMode = false). Static cover
+-/// is shown in the same stage when motion is off/unavailable (uncropped square
+-/// full-width cover melting into `base`, never a separate inset box). Title sits
+-/// on the melt tail; artist / metadata / 46pt glass action bar below stay put.
++/// Width probe so proportional vertical offsets follow the actual screen width
++/// without wrapping the header in an unbounded-height GeometryReader.
++private struct AlbumImmersiveHeaderWidthKey: PreferenceKey {
++    static var defaultValue: CGFloat = 0
++    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
++        value = max(value, nextValue())
++    }
++}
++
++/// Album page static poster header (Build 12, owner-approved layout): centered
++/// inset square cover (50% width, 14pt continuous corners), centered title,
++/// plain-text tappable artist, centered metadata and the existing 46pt glass
++/// action bar over the shared concentric zoomed-cover background. Pure static:
++/// holds no MotionCoverModel, requests no motion resource, and paints no stage
++/// or scrim rectangle of its own.
+ struct AlbumImmersiveHeader<Actions: View>: View {
+     let artworkURL: String?
+     let title: String
+@@ -36,42 +45,10 @@ struct AlbumImmersiveHeader<Actions: View>: View {
+     var isLoading = false
+     @ViewBuilder var actions: () -> Actions
+ 
+-    @State private var staticBaseColor: Color?
+-    @State private var restMinY: CGFloat?
+-    @State private var isHeaderVisible = true
+-    @StateObject private var motionModel = MotionCoverModel()
+-    @ObservedObject private var settings = SettingsManager.shared
+-    @Environment(\.scenePhase) private var scenePhase
+-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
++    @State private var layoutWidth: CGFloat = 0
+     @Environment(\.openDestination) private var openDestination
+ 
+-    private static var fallbackBase: Color {
+-        Color(red: 0.12, green: 0.12, blue: 0.13)
+-    }
+-
+-    private var motionEnabled: Bool { settings.motionCoverEnabled && !reduceMotion }
+-
+-    private var motionTrackKey: String {
+-        let flags = (settings.motionCoverAppleMusicEnabled ? "1" : "0")
+-            + (settings.motionCoverNeteaseEnabled ? "1" : "0")
+-            + (settings.motionCoverQQEnabled ? "1" : "0")
+-        guard motionEnabled, let track = motionTrack, !isLoading else {
+-            return "off:\(flags):\(settings.motionCoverEnabled)"
+-        }
+-        return "\(track.provider.rawValue):\(track.id):\(flags)"
+-    }
+-
+-    /// Same predicate Now Playing uses to hide its still cover: stays true during
+-    /// hold/dissolve so the page never flips back to static mid-handoff.
+-    private var motionVisible: Bool { motionEnabled && motionModel.screenHasMotion }
+-
+-    /// Matches NowPlayingMotionCover's baseLayer color (`displayed ?? incoming`).
+-    private var currentBaseColor: Color {
+-        if motionVisible, let b = motionModel.displayed?.base ?? motionModel.incoming?.base {
+-            return b
+-        }
+-        return staticBaseColor ?? Self.fallbackBase
+-    }
++    private var effectiveWidth: CGFloat { layoutWidth > 1 ? layoutWidth : 393 }
+ 
+     private var canOpenArtist: Bool {
+         guard !isLoading, let artistID, artistID != 0 else { return false }
+@@ -79,237 +56,117 @@ struct AlbumImmersiveHeader<Actions: View>: View {
+     }
+ 
+     var body: some View {
+-        VStack(alignment: .leading, spacing: 0) {
+-            topStage
++        let w = effectiveWidth
++        let coverSide = w * 0.5
++        return VStack(spacing: 0) {
++            coverArtwork(side: coverSide)
++                .padding(.top, w * 0.31213)
++
++            titleView
++                .padding(.top, w * 0.020)
++                .padding(.horizontal, Theme.Spacing.phonePage)
++
+             artistBlock
++                .padding(.top, w * 0.010)
+                 .padding(.horizontal, Theme.Spacing.phonePage)
+-            if isLoading {
+-                SkeletonView(cornerRadius: 4)
+-                    .frame(width: 170, height: 20)
+-                    .padding(.horizontal, Theme.Spacing.phonePage)
+-                    .padding(.top, Theme.Spacing.micro)
+-            } else if !metadataText.isEmpty {
++
++            if !isLoading && !metadataText.isEmpty {
+                 Text(metadataText)
+-                    .font(Theme.Typography.secondary)
+-                    .foregroundStyle(.white.opacity(0.68))
++                    .font(.system(size: 12))
++                    .foregroundStyle(.white.opacity(0.75))
+                     .lineLimit(1)
+-                    .minimumScaleFactor(0.85)
++                    .minimumScaleFactor(0.8)
++                    .frame(maxWidth: .infinity, alignment: .center)
+                     .padding(.horizontal, Theme.Spacing.phonePage)
+-                    .padding(.top, Theme.Spacing.micro)
++                    .padding(.top, 4)
+             }
++
+             actions()
++                .padding(.top, w * 0.010)
+                 .padding(.horizontal, Theme.Spacing.phonePage)
+-                .padding(.top, Theme.Spacing.tight)
+-        }
+-        .preference(key: AlbumImmersiveBaseColorKey.self, value: AlbumImmersiveBaseStyle(color: currentBaseColor, motionVisible: motionVisible))
+-        .task(id: artworkURL) {
+-            await loadStaticBaseColor()
+         }
+-        // Re-run on return from a pushed page to resume an interrupted lookup.
+-        // Hidden transitions are ignored (never clear an already-shown cover);
+-        // an already-displayed video hits the reducer's select guard and returns [].
+-        .task(id: "\(motionTrackKey)|\(isHeaderVisible)") {
+-            guard isHeaderVisible else { return }
+-            guard motionEnabled, let track = motionTrack, !isLoading else {
+-                await motionModel.load(nil)
+-                return
++        .frame(maxWidth: .infinity, alignment: .center)
++        .background {
++            GeometryReader { geo in
++                Color.clear
++                    .preference(key: AlbumImmersiveHeaderWidthKey.self, value: geo.size.width)
+             }
+-            await motionModel.load(track)
+-        }
+-        .onAppear { isHeaderVisible = true }
+-        .onDisappear {
+-            isHeaderVisible = false
+-            motionModel.handleClosed()
+         }
+-    }
+-
+-    private var topStage: some View {
+-        GeometryReader { geo in
+-            let width = geo.size.width
+-            let mediaH = width * 4 / 3
+-            let minY = geo.frame(in: .global).minY
+-            let stretch = reduceMotion ? 0 : min(width * 0.4, max(0, minY - (restMinY ?? minY)))
+-            let scale = 1 + stretch / max(1, mediaH)
+-            ZStack(alignment: .topLeading) {
+-                currentBaseColor
+-                    .allowsHitTesting(false)
+-
+-                ZStack(alignment: .topLeading) {
+-                    NowPlayingMotionCover(displayed: motionModel.displayed,
+-                                          incoming: motionModel.incoming,
+-                                          incomingReady: motionModel.incomingReady,
+-                                          dissolving: motionModel.dissolving,
+-                                          playing: scenePhase == .active && isHeaderVisible && motionEnabled,
+-                                          onFirstFrame: { motionModel.markFirstFrame($0) },
+-                                          onDissolveComplete: { motionModel.dissolveFinished() })
+-                        .frame(width: width, height: mediaH)
+-                        .allowsHitTesting(false)
+-                        .accessibilityHidden(true)
+-
+-                    staticStage(width: width, mediaHeight: mediaH)
+-                        .opacity(motionVisible ? 0 : 1)
+-                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: motionVisible)
+-                        .allowsHitTesting(false)
+-                        .accessibilityHidden(true)
+-
+-                    // Soft bell scrim behind the title band: keeps white title
+-                    // >= 4.5:1 even over a pure-white video frame at melt alpha.
+-                    LinearGradient(stops: [
+-                        .init(color: .clear, location: 0),
+-                        .init(color: .black.opacity(0.44), location: 0.5),
+-                        .init(color: .clear, location: 1)
+-                    ], startPoint: .top, endPoint: .bottom)
+-                        .frame(width: width, height: 76)
+-                        .offset(y: width * (413.5 / 393.0))
+-                        .opacity(motionVisible ? 1 : 0)
+-                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: motionVisible)
+-                        .allowsHitTesting(false)
+-
+-                    // Solid bridge over the melt tail where video mask alpha is already 0
+-                    // (0.97..1 of mediaH) and the static cover image is long gone. Animated on
+-                    // `motionVisible` (matching staticStage's own animation key) so static<->video
+-                    // crossfades 0.45s while video->video snaps in sync with `baseLayer`.
+-                    Rectangle()
+-                        .fill(currentBaseColor)
+-                        .frame(width: width, height: mediaH * 0.03, alignment: .topLeading)
+-                        .offset(y: mediaH * 0.97)
+-                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: motionVisible)
+-                        .allowsHitTesting(false)
+-                        .accessibilityHidden(true)
+-                }
+-                .frame(width: width, height: mediaH, alignment: .topLeading)
+-                .clipped()
+-                .scaleEffect(scale, anchor: .top)
+-                .offset(y: -stretch)
+-
+-                titleView
+-                    .padding(.horizontal, Theme.Spacing.phonePage)
+-                    .padding(.top, width * (438.0 / 393.0))
++        .onPreferenceChange(AlbumImmersiveHeaderWidthKey.self) { newWidth in
++            if newWidth > 1, abs(newWidth - layoutWidth) > 0.5 {
++                layoutWidth = newWidth
+             }
+-            .frame(width: width, height: mediaH, alignment: .topLeading)
+-            .onAppear { if restMinY == nil { restMinY = minY } }
+         }
+-        .aspectRatio(3.0 / 4.0, contentMode: .fit)
+     }
+ 
+-    private func staticStage(width: CGFloat, mediaHeight: CGFloat) -> some View {
+-        let base = staticBaseColor ?? Self.fallbackBase
+-        return ZStack(alignment: .topLeading) {
+-            base
+-            if !isLoading {
+-                CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false) {
+-                    base
+-                }
+-                .frame(width: width, height: width)
+-                .clipped()
+-                .mask {
+-                    LinearGradient(stops: [
+-                        .init(color: .black, location: 0.60),
+-                        .init(color: .black.opacity(0.82), location: 0.73),
+-                        .init(color: .black.opacity(0.28), location: 0.87),
+-                        .init(color: .clear, location: 0.99)
+-                    ], startPoint: .top, endPoint: .bottom)
++    private func coverArtwork(side: CGFloat) -> some View {
++        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
++        return ZStack {
++            if isLoading {
++                shape.fill(Color.white.opacity(0.10))
++            } else {
++                CachedAsyncImage(url: artworkURL?.resizedImageURL(600), animated: false) {
++                    shape.fill(Color.white.opacity(0.08))
+                 }
+-                LinearGradient(colors: [Color.black.opacity(0.28), Color.clear],
+-                               startPoint: .top, endPoint: .bottom)
+-                    .frame(width: width, height: 110)
+-                    .allowsHitTesting(false)
++                .frame(width: side, height: side)
++                .clipShape(shape)
+             }
+         }
+-        .frame(width: width, height: mediaHeight, alignment: .topLeading)
+-        .clipped()
++        .frame(width: side, height: side)
++        .shadow(color: Color.black.opacity(0.30), radius: 16, x: 0, y: 8)
++        .accessibilityHidden(true)
+     }
+ 
+     @ViewBuilder
+     private var titleView: some View {
+         if isLoading {
+             SkeletonView(cornerRadius: 4)
+-                .frame(width: 200, height: 26)
+-                .frame(maxWidth: .infinity, alignment: .leading)
++                .frame(width: 120, height: 20)
++                .frame(maxWidth: .infinity, alignment: .center)
+         } else {
+             Text(title)
+-                .font(Theme.Typography.detailTitle)
++                .font(.system(size: 19.5, weight: .bold))
+                 .foregroundStyle(.white)
+                 .lineLimit(2)
+                 .minimumScaleFactor(0.85)
++                .multilineTextAlignment(.center)
+                 .accessibilityAddTraits(.isHeader)
+                 .appMainTitle()
+-                .frame(maxWidth: .infinity, alignment: .leading)
++                .frame(maxWidth: .infinity, alignment: .center)
+         }
+     }
+ 
+     @ViewBuilder
+     private var artistBlock: some View {
+         if isLoading {
+-            HStack(spacing: Theme.Spacing.small) {
+-                SkeletonView(cornerRadius: 10).frame(width: 20, height: 20)
+-                SkeletonView(cornerRadius: 4).frame(width: 120, height: 16)
+-            }
+-            .frame(maxWidth: .infinity, alignment: .leading)
++            SkeletonView(cornerRadius: 4)
++                .frame(width: 110, height: 14)
++                .frame(maxWidth: .infinity, alignment: .center)
+         } else if canOpenArtist, let artistID {
+             Button {
+                 openDestination(.artist(artistID))
+             } label: {
+-                artistLabel
+-                    .contentShape(Rectangle().inset(by: -6))
++                Text(subtitle)
++                    .font(.system(size: 15.5))
++                    .foregroundStyle(.white.opacity(0.92))
++                    .lineLimit(1)
++                    .minimumScaleFactor(0.85)
++                    .padding(.vertical, 2)
++                    .contentShape(Rectangle())
+             }
+             .buttonStyle(.plain)
+             .accessibilityLabel("打开歌手：\(subtitle)")
+             .accessibilityIdentifier("albumHeaderArtist")
+         } else {
+-            artistLabel
+-        }
+-    }
+-
+-    private var artistLabel: some View {
+-        HStack(spacing: Theme.Spacing.small) {
+-            if let avatarURL {
+-                CachedAsyncImage(url: avatarURL.resizedImageURL(80), animated: false) {
+-                    Image(systemName: "person.crop.circle.fill")
+-                        .resizable().foregroundStyle(.white.opacity(0.7))
+-                }
+-                .frame(width: 20, height: 20)
+-                .clipShape(Circle())
+-            }
+             Text(subtitle)
+-                .font(Theme.Typography.secondary)
+-                .foregroundStyle(.white.opacity(0.9))
++                .font(.system(size: 15.5))
++                .foregroundStyle(.white.opacity(0.92))
+                 .lineLimit(1)
++                .minimumScaleFactor(0.85)
++                .padding(.vertical, 2)
++                .frame(maxWidth: .infinity, alignment: .center)
+         }
+     }
+-
+-    private func loadStaticBaseColor() async {
+-        guard let url = artworkURL?.resizedImageURL(1536) else {
+-            staticBaseColor = nil
+-            return
+-        }
+-        if let cached = ImageCache.shared.cachedImage(for: url),
+-           let color = Self.edgeBaseColor(from: cached) {
+-            staticBaseColor = color
+-            return
+-        }
+-        let loaded = await ImageCache.shared.image(for: url)
+-        guard !Task.isCancelled, let loaded, let color = Self.edgeBaseColor(from: loaded) else { return }
+-        staticBaseColor = color
+-    }
+-
+-    /// Identical sampling to MotionCover.load: average bottom 10% strip and pass
+-    /// through MotionCover.readable (luminance <= 0.16), so static `base` and video
+-    /// `base` come from one colour pipeline.
+-    private static func edgeBaseColor(from image: PlatformImage) -> Color? {
+-        guard let frame = image.cgImageRef, frame.width > 0, frame.height > 0 else { return nil }
+-        let w = CGFloat(frame.width)
+-        let h = CGFloat(frame.height)
+-        let strip = CGRect(x: 0, y: h * 9 / 10, width: w, height: max(1, h / 10))
+-        guard let edge = frame.cropping(to: strip) else { return nil }
+-        var pixel = [UInt8](repeating: 0, count: 4)
+-        guard let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+-                                      space: CGColorSpaceCreateDeviceRGB(),
+-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+-        context.interpolationQuality = .medium
+-        context.draw(edge, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+-        return MotionCover.readable(pixel.prefix(3).map { Double($0) / 255 })
+-    }
+ }
+ 
+ /// Compact album action bar for the immersive header. Borrows Apple Music's
+ diff --git a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
+index 3133d69..38d5f9c 100644
+--- a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
++++ b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
+@@ -321,6 +321,488 @@ actor DetailArtworkProvider {
+     }
+ }
+ 
++/// Result of rendering the approved "concentric zoomed cover" poster backdrop.
++struct AlbumPosterBackgroundResult: @unchecked Sendable {
++    let image: CGImage
++    let bottomRed: Double
++    let bottomGreen: Double
++    let bottomBlue: Double
++}
++
++/// Pure Swift (no CoreImage filter graph, no UIKit/AppKit types) renderer that
++/// reproduces the owner-approved static poster background 1:1:
++///   - bilinear sample of the zoomed still cover with mirror-reflect bounds
++///   - separable sRGB Gaussian blur
++///   - linear-light chroma/highlight shaping + smooth luminance envelopes
++///   - power-law soft knee tone mapping (keeps texture derivative alive)
++/// All geometry constants are evaluated in the reference 1179-wide coordinate
++/// space so portrait iPhones of any aspect share the exact same composition.
++enum AlbumPosterBackgroundEngine {
++    private static let refW: Double = 1179.0
++    private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
++
++    private static let linearToSrgbLUT: [Float] = {
++        (0...16384).map { i in
++            let v = Double(i) / 16384.0
++            let s = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055
++            return Float(s)
++        }
++    }()
++
++    @inline(__always)
++    private static func srgbToLinear(_ v: Double) -> Double {
++        v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
++    }
++
++    @inline(__always)
++    private static func linearToSrgb(_ v: Double) -> Float {
++        let x = v <= 0 ? 0 : (v >= 1 ? 1 : v)
++        let f = x * 16384.0
++        let i = Int(f)
++        if i >= 16384 { return linearToSrgbLUT[16384] }
++        let frac = Float(f - Double(i))
++        let a = linearToSrgbLUT[i]
++        let b = linearToSrgbLUT[i + 1]
++        return a + (b - a) * frac
++    }
++
++    @inline(__always)
++    private static func smoothstep(_ a: Double, _ b: Double, _ x: Double) -> Double {
++        if x <= a { return 0 }
++        if x >= b { return 1 }
++        let t = (x - a) / (b - a)
++        return t * t * (3.0 - 2.0 * t)
++    }
++
++    @inline(__always)
++    private static func luminance(_ r: Double, _ g: Double, _ b: Double) -> Double {
++        0.2126 * r + 0.7152 * g + 0.0722 * b
++    }
++
++    @inline(__always)
++    private static func reflectSampleIndex(_ i: Int, _ size: Int) -> Int {
++        // np.pad(mode: "reflect") integer reflection (excludes boundary pixel).
++        let period = 2 * (size - 1)
++        if period <= 0 { return 0 }
++        let m = ((i % period) + period) % period
++        return m < size ? m : period - m
++    }
++
++    @inline(__always)
++    private static func mirrorConvIndex(_ i: Int, _ size: Int) -> Int {
++        // scipy.ndimage gaussian_filter default mode="reflect" (half-sample).
++        if i < 0 { return -i }
++        if i >= size { return 2 * size - 2 - i }
++        return i
++    }
++
++    private static func gaussianKernel(_ sigma: Double) -> [Double] {
++        let s = max(sigma, 0.01)
++        let radius = max(1, Int(ceil(3.0 * s)))
++        var kernel = [Double](repeating: 0, count: 2 * radius + 1)
++        var sum = 0.0
++        for i in -radius...radius {
++            let v = exp(-0.5 * Double(i * i) / (s * s))
++            kernel[i + radius] = v
++            sum += v
++        }
++        if sum > 0 {
++            for i in 0..<kernel.count { kernel[i] /= sum }
++        }
++        return kernel
++    }
++
++    private static func separableBlur(_ src: [Double], width: Int, height: Int,
++                                      channels: Int, sigmaX: Double, sigmaY: Double) -> [Double] {
++        let kx = gaussianKernel(sigmaX)
++        let ky = gaussianKernel(sigmaY)
++        let rx = kx.count / 2
++        let ry = ky.count / 2
++        var tmp = [Double](repeating: 0, count: src.count)
++        var dst = [Double](repeating: 0, count: src.count)
++
++        // Precompute horizontal mirror column offsets for each x.
++        var colOffsets = [[Int]](repeating: [], count: width)
++        for x in 0..<width {
++            colOffsets[x] = (-rx...rx).map { mirrorConvIndex(x + $0, width) }
++        }
++        let rowIndices = (0..<height).map { y -> [Int] in
++            (-ry...ry).map { mirrorConvIndex(y + $0, height) }
++        }
++
++        if channels == 3 {
++            let stride = 3
++            for y in 0..<height {
++                let row = y * width * stride
++                for x in 0..<width {
++                    let offsets = colOffsets[x]
++                    var a0 = 0.0, a1 = 0.0, a2 = 0.0
++                    for t in 0..<kx.count {
++                        let base = row + offsets[t] * stride
++                        let w = kx[t]
++                        a0 += src[base] * w
++                        a1 += src[base + 1] * w
++                        a2 += src[base + 2] * w
++                    }
++                    let out = row + x * stride
++                    tmp[out] = a0; tmp[out + 1] = a1; tmp[out + 2] = a2
++                }
++            }
++            for y in 0..<height {
++                let rIdx = rowIndices[y]
++                let outRow = y * width * stride
++                for x in 0..<width {
++                    var a0 = 0.0, a1 = 0.0, a2 = 0.0
++                    for t in 0..<ky.count {
++                        let base = rIdx[t] * width * stride + x * stride
++                        let w = ky[t]
++                        a0 += tmp[base] * w
++                        a1 += tmp[base + 1] * w
++                        a2 += tmp[base + 2] * w
++                    }
++                    let out = outRow + x * stride
++                    dst[out] = a0; dst[out + 1] = a1; dst[out + 2] = a2
++                }
++            }
++        } else {
++            for y in 0..<height {
++                let row = y * width
++                for x in 0..<width {
++                    let offsets = colOffsets[x]
++                    var acc = 0.0
++                    for t in 0..<kx.count { acc += src[row + offsets[t]] * kx[t] }
++                    tmp[row + x] = acc
++                }
++            }
++            for y in 0..<height {
++                let rIdx = rowIndices[y]
++                let outRow = y * width
++                for x in 0..<width {
++                    var acc = 0.0
++                    for t in 0..<ky.count { acc += tmp[rIdx[t] * width + x] * ky[t] }
++                    dst[outRow + x] = acc
++                }
++            }
++        }
++        return dst
++    }
++
++    static func render(source cgImage: CGImage, aspect: CGFloat) -> AlbumPosterBackgroundResult? {
++        let safeAspect = Double(min(max(aspect, 1.1), 3.4))
++        let w = 384
++        let h = max(32, Int((Double(w) * safeAspect).rounded()))
++        let k = Double(w) / refW
++
++        // 1. Decode source into 512x512 sRGB RGBA8 for fast bilinear sampling.
++        let srcSide = 512
++        let srcByteCount = srcSide * srcSide * 4
++        var srcBytes = [UInt8](repeating: 0, count: srcByteCount)
++        guard let srcCtx = srcBytes.withUnsafeMutableBytes({ raw -> CGContext? in
++            guard let base = raw.baseAddress else { return nil }
++            return CGContext(data: base, width: srcSide, height: srcSide,
++                             bitsPerComponent: 8, bytesPerRow: srcSide * 4,
++                             space: colorSpace,
++                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
++        }) else { return nil }
++        srcCtx.interpolationQuality = .high
++        srcCtx.draw(cgImage, in: CGRect(x: 0, y: 0, width: srcSide, height: srcSide))
++
++        // 2. Reference-space geometry (identical to the approved Python script).
++        let coverSide = 0.5004 * refW
++        let coverTop = 0.31213 * refW
++        let coverBottom = coverTop + coverSide
++        let cxC = refW * 0.5
++        let cyC = coverTop + coverSide * 0.5
++        let zoomSide = 2.39213 * refW
++        let cxBg = cxC
++        let cyBg = cyC + 0.16115 * refW
++        let leftX = cxBg - zoomSide * 0.5
++        let topY = cyBg - zoomSide * 0.5
++
++        // Per-column and per-row bilinear taps (mirror reflect).
++        var tapX0 = [Int](repeating: 0, count: w)
++        var tapX1 = [Int](repeating: 0, count: w)
++        var fracX = [Double](repeating: 0, count: w)
++        for x in 0..<w {
++            let xr = (Double(x) + 0.5) / k
++            let sx = (xr - leftX) * Double(srcSide) / zoomSide
++            let x0 = Int(floor(sx))
++            tapX0[x] = reflectSampleIndex(x0, srcSide)
++            tapX1[x] = reflectSampleIndex(x0 + 1, srcSide)
++            fracX[x] = sx - Double(x0)
++        }
++        var tapY0 = [Int](repeating: 0, count: h)
++        var tapY1 = [Int](repeating: 0, count: h)
++        var fracY = [Double](repeating: 0, count: h)
++        for y in 0..<h {
++            let yr = (Double(y) + 0.5) / k
++            let sy = (yr - topY) * Double(srcSide) / zoomSide
++            let y0 = Int(floor(sy))
++            tapY0[y] = reflectSampleIndex(y0, srcSide)
++            tapY1[y] = reflectSampleIndex(y0 + 1, srcSide)
++            fracY[y] = sy - Double(y0)
++        }
++
++        var sampled = [Double](repeating: 0, count: w * h * 3)
++        for y in 0..<h {
++            let r0 = tapY0[y] * srcSide
++            let r1 = tapY1[y] * srcSide
++            let fy = fracY[y]
++            let rowOut = y * w * 3
++            for x in 0..<w {
++                let p00 = (r0 + tapX0[x]) * 4
++                let p10 = (r0 + tapX1[x]) * 4
++                let p01 = (r1 + tapX0[x]) * 4
++                let p11 = (r1 + tapX1[x]) * 4
++                let fx = fracX[x]
++                let w00 = (1.0 - fx) * (1.0 - fy)
++                let w10 = fx * (1.0 - fy)
++                let w01 = (1.0 - fx) * fy
++                let w11 = fx * fy
++                let o = rowOut + x * 3
++                for c in 0..<3 {
++                    let v = Double(srcBytes[p00 + c]) * w00 + Double(srcBytes[p10 + c]) * w10
++                        + Double(srcBytes[p01 + c]) * w01 + Double(srcBytes[p11 + c]) * w11
++                    sampled[o + c] = v / 255.0
++                }
++            }
++        }
++
++        // 3. Separable Gaussian blur in sRGB space.
++        let blurred = separableBlur(sampled, width: w, height: h, channels: 3,
++                                    sigmaX: 0.03902 * Double(w),
++                                    sigmaY: 0.04410 * Double(w))
++
++        // 4. Linear light conversion and mean luminance.
++        let pixelCount = w * h
++        var lin = [Double](repeating: 0, count: pixelCount * 3)
++        var sumLum = 0.0
++        for p in 0..<pixelCount {
++            let o = p * 3
++            let r = srgbToLinear(blurred[o])
++            let g = srgbToLinear(blurred[o + 1])
++            let b = srgbToLinear(blurred[o + 2])
++            lin[o] = r; lin[o + 1] = g; lin[o + 2] = b
++            sumLum += luminance(r, g, b)
++        }
++        let meanLum = sumLum / Double(max(pixelCount, 1))
++        let meanR = meanLum * 1.02
++        let meanG = meanLum * 0.96
++        let meanB = meanLum * 0.90
++
++        var linSat = [Double](repeating: 0, count: pixelCount * 3)
++        for p in 0..<pixelCount {
++            let o = p * 3
++            let mr = 0.90 * lin[o] + 0.10 * meanR
++            let mg = 0.90 * lin[o + 1] + 0.10 * meanG
++            let mb = 0.90 * lin[o + 2] + 0.10 * meanB
++            let lm = luminance(mr, mg, mb)
++            let sr = max(lm + 1.16 * (mr - lm), 0)
++            let sg = max(lm + 1.16 * (mg - lm), 0)
++            let sb = max(lm + 1.16 * (mb - lm), 0)
++            let l0 = luminance(sr, sg, sb) + 1e-6
++            let inv = 1.0 / (1.0 + 3.1 * l0)
++            linSat[o] = sr * inv
++            linSat[o + 1] = sg * inv
++            linSat[o + 2] = sb * inv
++        }
++
++        // 5. Smooth luminance envelopes (row-only) and horizontal lcap profile.
++        var envRow = [Double](repeating: 0, count: h)
++        var targetRow = [Double](repeating: 0, count: h)
++        for y in 0..<h {
++            let yr = (Double(y) + 0.5) / k
++            var env = 0.92 - 0.42 * smoothstep(coverBottom - 120, coverBottom + 250, yr)
++                + 0.03 * smoothstep(coverBottom + 350, coverBottom + 850, yr)
++            env *= (1.0 - 0.26 * (1.0 - smoothstep(40, 250, yr)))
++            envRow[y] = env
++            var tl = 0.0195 + 0.062 * smoothstep(coverTop - 120, coverTop + 140, yr)
++                * (1.0 - smoothstep(coverBottom - 120, coverBottom + 60, yr))
++            tl *= (1.0 - 0.32 * (1.0 - smoothstep(40, 240, yr)))
++            targetRow[y] = tl
++        }
++        var capRowDip = [Double](repeating: 0, count: h)
++        for y in 0..<h {
++            let yr = (Double(y) + 0.5) / k
++            capRowDip[y] = 0.24 * smoothstep(coverBottom + 210, coverBottom + 520, yr)
++        }
++        var hGaussX = [Double](repeating: 0, count: w)
++        for x in 0..<w {
++            let xr = (Double(x) + 0.5) / k
++            let dx = (xr - 0.3393 * refW) / (0.2714 * refW)
++            hGaussX[x] = exp(-0.5 * dx * dx)
++        }
++
++        var linE = [Double](repeating: 0, count: pixelCount * 3)
++        var lumE = [Double](repeating: 0, count: pixelCount)
++        for y in 0..<h {
++            let env = envRow[y]
++            let row = y * w
++            for x in 0..<w {
++                let o = (row + x) * 3
++                let r = linSat[o] * env
++                let g = linSat[o + 1] * env
++                let b = linSat[o + 2] * env
++                linE[o] = r; linE[o + 1] = g; linE[o + 2] = b
++                lumE[row + x] = luminance(r, g, b)
++            }
++        }
++
++        // 6. Smooth luminance field via 8x8 block average + Gaussian on small grid.
++        let block = 8
++        let gw = max(8, w / block)
++        let gh = max(8, h / block)
++        var grid = [Double](repeating: 0, count: gw * gh)
++        for gy in 0..<gh {
++            let y0 = gy * block
++            let y1 = min(h, y0 + block)
++            for gx in 0..<gw {
++                let x0 = gx * block
++                let x1 = min(w, x0 + block)
++                var s = 0.0
++                for yy in y0..<y1 {
++                    for xx in x0..<x1 { s += lumE[yy * w + xx] }
++                }
++                grid[gy * gw + gx] = s / Double(max(1, (y1 - y0) * (x1 - x0)))
++            }
++        }
++        let gridBlur = separableBlur(grid, width: gw, height: gh, channels: 1,
++                                     sigmaX: 0.10178 * Double(gw),
++                                     sigmaY: 0.10178 * Double(gw))
++
++        // 7. Local contrast lift to target_L + power-law soft knee + sRGB encode.
++        var outBytes = [UInt8](repeating: 255, count: pixelCount * 4)
++        var bottomSR = 0.0, bottomSG = 0.0, bottomSB = 0.0
++        var bottomCount = 0
++        let bottomStartY = Int(Double(h) * 0.9)
++
++        for y in 0..<h {
++            let targetL = targetRow[y]
++            let capDip = capRowDip[y]
++            let gyPos = (Double(y) + 0.5) / Double(block) - 0.5
++            let gy0f = floor(gyPos)
++            let fy = gyPos - gy0f
++            let gyA = min(max(Int(gy0f), 0), gh - 1)
++            let gyB = min(gyA + 1, gh - 1)
++            let rowOut = y * w
++
++            for x in 0..<w {
++                let gxPos = (Double(x) + 0.5) / Double(block) - 0.5
++                let gx0f = floor(gxPos)
++                let fx = gxPos - gx0f
++                let gxA = min(max(Int(gx0f), 0), gw - 1)
++                let gxB = min(gxA + 1, gw - 1)
++                let l00 = gridBlur[gyA * gw + gxA]
++                let l10 = gridBlur[gyA * gw + gxB]
++                let l01 = gridBlur[gyB * gw + gxA]
++                let l11 = gridBlur[gyB * gw + gxB]
++                let lSmooth = l00 * (1 - fx) * (1 - fy) + l10 * fx * (1 - fy)
++                    + l01 * (1 - fx) * fy + l11 * fx * fy
++
++                let idx = rowOut + x
++                let o = idx * 3
++                let r = linE[o], g = linE[o + 1], b = linE[o + 2]
++                let lum = luminance(r, g, b)
++                let lDenom = lum + 1e-7
++                let ratio = (lum + 1e-7) / (lSmooth + 1e-5)
++                let lNew = targetL * pow(ratio, 0.78)
++
++                let lcap = targetL * 2.05 * (1.0 - capDip * hGaussX[x])
++                let knee = 0.70 * lcap
++                let span = max(lcap - knee, 1e-5)
++                let lOut: Double
++                if lNew <= knee {
++                    lOut = lNew
++                } else {
++                    lOut = knee + span * pow((lNew - knee) / span, 0.42)
++                }
++                let gain = lOut / lDenom
++                let sr = linearToSrgb(r * gain)
++                let sg = linearToSrgb(g * gain)
++                let sb = linearToSrgb(b * gain)
++
++                // Deterministic sub-LSB dither to prevent OLED gradient banding.
++                let hash = (idx &* 2654435761) & 1023
++                let dither = (Double(hash) / 1023.0 - 0.5) * (0.8 / 255.0)
++                let br = min(255, max(0, Int((Double(sr) + dither) * 255.0 + 0.5)))
++                let bgc = min(255, max(0, Int((Double(sg) + dither) * 255.0 + 0.5)))
++                let bb = min(255, max(0, Int((Double(sb) + dither) * 255.0 + 0.5)))
++                let bo = idx * 4
++                outBytes[bo] = UInt8(br)
++                outBytes[bo + 1] = UInt8(bgc)
++                outBytes[bo + 2] = UInt8(bb)
++                outBytes[bo + 3] = 255
++                if y >= bottomStartY {
++                    bottomSR += Double(br) / 255.0
++                    bottomSG += Double(bgc) / 255.0
++                    bottomSB += Double(bb) / 255.0
++                    bottomCount += 1
++                }
++            }
++        }
++
++        let countD = Double(max(1, bottomCount))
++        guard let ctx = outBytes.withUnsafeMutableBytes({ raw -> CGContext? in
++            guard let base = raw.baseAddress else { return nil }
++            return CGContext(data: base, width: w, height: h,
++                             bitsPerComponent: 8, bytesPerRow: w * 4,
++                             space: colorSpace,
++                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
++        }), let image = ctx.makeImage() else { return nil }
++
++        return AlbumPosterBackgroundResult(image: image,
++                                           bottomRed: bottomSR / countD,
++                                           bottomGreen: bottomSG / countD,
++                                           bottomBlue: bottomSB / countD)
++    }
++}
++
++final class AlbumPosterBackgroundBox: NSObject {
++    let result: AlbumPosterBackgroundResult
++    init(_ result: AlbumPosterBackgroundResult) { self.result = result }
++}
++
++/// Actor cache + loader for the album page's concentric zoom poster backdrop.
++/// Only used when `DetailArtworkBackground.extendedPoster` is true (iPhone album
++/// pages); all other pages keep their existing `.styleA` / `.immersive` layers.
++actor AlbumPosterBackgroundProvider {
++    static let shared = AlbumPosterBackgroundProvider()
++    private let cache: NSCache<NSString, AlbumPosterBackgroundBox> = {
++        let cache = NSCache<NSString, AlbumPosterBackgroundBox>()
++        cache.countLimit = 12
++        return cache
++    }()
++    private var inflight: [String: Task<AlbumPosterBackgroundResult?, Never>] = [:]
++
++    static func cacheKey(url: URL, aspect: CGFloat) -> String {
++        "\(url.absoluteString)#poster#\(Int((aspect * 100).rounded()))"
++    }
++
++    func cached(key: String) -> AlbumPosterBackgroundResult? {
++        cache.object(forKey: key as NSString)?.result
++    }
++
++    func poster(for url: URL, aspect: CGFloat) async -> AlbumPosterBackgroundResult? {
++        let key = Self.cacheKey(url: url, aspect: aspect)
++        if let hit = cache.object(forKey: key as NSString) { return hit.result }
++        if let existing = inflight[key] { return await existing.value }
++        let task = Task.detached(priority: .userInitiated) { () -> AlbumPosterBackgroundResult? in
++            let requestURL = url.absoluteString.resizedImageURL(600) ?? url
++            guard let platformImage = await ImageCache.shared.image(for: requestURL),
++                  let cg = platformImage.cgImageRef else { return nil }
++            return AlbumPosterBackgroundEngine.render(source: cg, aspect: aspect)
++        }
++        inflight[key] = task
++        let result = await task.value
++        inflight[key] = nil
++        if let result {
++            cache.setObject(AlbumPosterBackgroundBox(result), forKey: key as NSString,
++                            cost: result.image.width * result.image.height * 4)
++        }
++        return result
++    }
++}
++
+ struct DetailArtworkBackground: ViewModifier {
+     /// `.styleA` is the accepted frosted-glass look (blurred art over a dark
+     /// base). `.immersive` is the album page's pure OKLCH surface that the
+@@ -333,9 +815,11 @@ struct DetailArtworkBackground: ViewModifier {
+     var style: Style = .styleA
+     var flatBaseOverride: Color? = nil
+     var flatBaseMotionVisible: Bool = false
++    var extendedPoster: Bool = false
+     @Environment(\.colorScheme) private var systemScheme
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+     @State private var assets: DetailArtworkAssets?
++    @State private var posterAssets: AlbumPosterBackgroundResult?
+     @State private var backgroundID = 0
+     @State private var foregroundScheme: ColorScheme?
+ 
+@@ -347,6 +831,9 @@ struct DetailArtworkBackground: ViewModifier {
+     private var usesArtworkBackground: Bool {
+         enabled && phoneLayout.isEnabled
+     }
++    private var usesPosterBackground: Bool {
++        extendedPoster && usesArtworkBackground
++    }
+ 
+     /// The immersive layout is iOS-only; a narrow Mac window must never get it.
+     private var effectiveStyle: Style {
+@@ -358,6 +845,9 @@ struct DetailArtworkBackground: ViewModifier {
+     }
+ 
+     private var surface: Color {
++        if usesPosterBackground, let poster = posterAssets {
++            return Color(.sRGB, red: poster.bottomRed, green: poster.bottomGreen, blue: poster.bottomBlue, opacity: 1)
++        }
+         if let activeFlatBase { return activeFlatBase }
+         return effectiveStyle == .immersive ? palette.immersiveBackground : palette.background
+     }
+@@ -433,7 +923,9 @@ struct DetailArtworkBackground: ViewModifier {
+ 
+     private func artworkLayer(_ palette: DetailArtworkAssets, size: CGSize) -> some View {
+         ZStack {
+-            if let flat = activeFlatBase {
++            if usesPosterBackground {
++                posterLayer(palette, size: size)
++            } else if let flat = activeFlatBase {
+                 Rectangle()
+                     .fill(flat)
+                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: flatBaseMotionVisible)
+@@ -489,6 +981,38 @@ struct DetailArtworkBackground: ViewModifier {
+         .clipped()
+     }
+ 
++    private func posterLayer(_ palette: DetailArtworkAssets, size: CGSize) -> some View {
++        let aspect = min(max(size.height / max(size.width, 1), 1.1), 3.4)
++        return ZStack {
++            palette.immersiveBackground
++            if let poster = posterAssets {
++                Image(decorative: poster.image, scale: 1)
++                    .resizable()
++                    .scaledToFill()
++                    .frame(width: size.width, height: size.height)
++                    .clipped()
++                    .id(ObjectIdentifier(poster.image))
++                    .transition(.opacity)
++            }
++        }
++        .frame(width: size.width, height: size.height)
++        .clipped()
++        .task(id: "poster:\(artworkURL ?? ""):\(Int((aspect * 100).rounded()))") {
++            guard let raw = artworkURL, let url = URL(string: raw) else { return }
++            let provider = AlbumPosterBackgroundProvider.shared
++            let key = AlbumPosterBackgroundProvider.cacheKey(url: url, aspect: aspect)
++            if let cached = await provider.cached(key: key) {
++                posterAssets = cached
++                return
++            }
++            let loaded = await provider.poster(for: url, aspect: aspect)
++            guard !Task.isCancelled, let loaded else { return }
++            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.35)) {
++                posterAssets = loaded
++            }
++        }
++    }
++
+     private static func immersiveBaseStops(_ s: DetailImmersiveStops) -> [Gradient.Stop] {
+         let locations: [CGFloat] = [0.0, 0.44, 0.58, 0.78, 1.0]
+         return (0..<5).map { i in
+ diff --git a/Sources/Coda/Features/Shared/TrackListScrollView.swift b/Sources/Coda/Features/Shared/TrackListScrollView.swift
+index 93a2630..1d843c1 100644
+--- a/Sources/Coda/Features/Shared/TrackListScrollView.swift
++++ b/Sources/Coda/Features/Shared/TrackListScrollView.swift
+@@ -766,13 +766,14 @@ private struct MusicLibraryArtworkBackground: ViewModifier {
+     var style: DetailArtworkBackground.Style = .styleA
+     var flatBaseOverride: Color? = nil
+     var flatBaseMotionVisible: Bool = false
++    var extendedPoster: Bool = false
+ 
+     // Wrap the content so the artwork's light/dark verdict also sets the
+     // foreground color scheme (white text on dark art, black on light art).
+     // Off the phone layout, DetailArtworkBackground falls back to the plain
+     // library background.
+     func body(content: Content) -> some View {
+-        content.modifier(DetailArtworkBackground(artworkURL: artworkURL, style: style, flatBaseOverride: flatBaseOverride, flatBaseMotionVisible: flatBaseMotionVisible))
++        content.modifier(DetailArtworkBackground(artworkURL: artworkURL, style: style, flatBaseOverride: flatBaseOverride, flatBaseMotionVisible: flatBaseMotionVisible, extendedPoster: extendedPoster))
+     }
+ }
+ 
+@@ -788,9 +789,11 @@ extension View {
+     func musicLibraryArtworkBackground(_ artworkURL: String?,
+                                        style: DetailArtworkBackground.Style,
+                                        flatBaseOverride: Color?,
+-                                       flatBaseMotionVisible: Bool = false) -> some View {
++                                       flatBaseMotionVisible: Bool = false,
++                                       extendedPoster: Bool = false) -> some View {
+         modifier(MusicLibraryArtworkBackground(artworkURL: artworkURL, style: style,
+                                                flatBaseOverride: flatBaseOverride,
+-                                               flatBaseMotionVisible: flatBaseMotionVisible))
++                                               flatBaseMotionVisible: flatBaseMotionVisible,
++                                               extendedPoster: extendedPoster))
+     }
+ }
