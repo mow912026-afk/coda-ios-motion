@@ -88,12 +88,12 @@ jobs:
           FIX4_SHA="5d255c62d76c571f5dcb301cb7534ed0fe36510737d1d44048873e72640ab59a"
           FIX5_SHA="d02dc5c7e4470f5ce25f445364ead425cb3a143dd2cf6bb8406c9f25544485f2"
           FIX6_SHA="fca4dcd6b8e038918f3c66368cb3035a991480a385e2a9963dc90e22e3601264"
-          FIX7_SHA="0ef4473f6e97206913c52ac2d8638cc604df09b8ac35ee1845f7df06bf0341fb"
+          FIX7_SHA="528d5b88f462e07a5636278d9c9db745a4e809f9a2a0455bbf91dcb4268d11a6"
           FIX7B_SHA="3089f69f14ced63524274ff65e7769ee2eca403794ec06a6d72e7363fd72a750"
           if command -v sha256sum >/dev/null 2>&1; then
-            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" "$FIX6_SHA" "$FIX6_PATCH" "$FIX7_SHA" "$FIX7_PATCH" "$FIX7B_SHA" "$FIX7B_PATCH" | sha256sum -c -
+            printf '%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" "$FIX6_SHA" "$FIX6_PATCH" "$FIX7_SHA" "$FIX7_PATCH" "$FIX7B_SHA" "$FIX7B_PATCH" | sha256sum -c -
           else
-            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" "$FIX6_SHA" "$FIX6_PATCH" "$FIX7_SHA" "$FIX7_PATCH" "$FIX7B_SHA" "$FIX7B_PATCH" | shasum -a 256 -c -
+            printf '%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" "$FIX6_SHA" "$FIX6_PATCH" "$FIX7_SHA" "$FIX7_PATCH" "$FIX7B_SHA" "$FIX7B_PATCH" | shasum -a 256 -c -
           fi
           git apply --check --whitespace=nowarn "$INC_PATCH"
           git apply --whitespace=nowarn "$INC_PATCH"
@@ -158,7 +158,7 @@ jobs:
           ls -lh "$IPA"
           echo "IPA_PATH=$IPA" >> "$GITHUB_ENV"
           EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")
-          echo "Binary MotionBackgroundResolverV2 symbol count:" 
+          echo "Binary MotionBackgroundResolverV2 symbol count:"
           strings "$APP/$EXE" | grep -c "MotionBackgroundResolverV2" || true
           echo "Binary NcmMotionClientV2 symbol count:"
           strings "$APP/$EXE" | grep -c "NcmMotionClientV2" || true
