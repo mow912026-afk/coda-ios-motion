@@ -1,3 +1,4 @@
+
 name: build-ios-v2
 on:
   push:
@@ -71,15 +72,18 @@ jobs:
           curl -fsSL --retry 5 "$BASE_URL/fix-round-3.patch" -o "$FIX3_PATCH"
           FIX4_PATCH="$GITHUB_WORKSPACE/patches/fix-round-4.patch"
           test -f "$FIX4_PATCH"
+          FIX5_PATCH="$GITHUB_WORKSPACE/patches/fix-round-5.patch"
+          test -f "$FIX5_PATCH"
           INC_SHA="b8c421c442e43c47d325713c2898ee4fdea224162367241cf93ab6b49272ee6f"
           FIX_SHA="fee5cd4116353128bc4bca8400fef5e6819ab2bbc1cf609feadd807cd6b18229"
           FIX2_SHA="f956208220ea21ec8c0bf5a74b344b95679f12ae994f6a2755910b2160888eaa"
           FIX3_SHA="da58f162c1c84bb5a24fd8b1be3f23d24877758861ed1df46d5b170fa3677a9d"
           FIX4_SHA="5d255c62d76c571f5dcb301cb7534ed0fe36510737d1d44048873e72640ab59a"
+          FIX5_SHA="d02dc5c7e4470f5ce25f445364ead425cb3a143dd2cf6bb8406c9f25544485f2"
           if command -v sha256sum >/dev/null 2>&1; then
-            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" | sha256sum -c -
+            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" | sha256sum -c -
           else
-            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" | shasum -a 256 -c -
+            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" | shasum -a 256 -c -
           fi
           git apply --check --whitespace=nowarn "$INC_PATCH"
           git apply --whitespace=nowarn "$INC_PATCH"
@@ -91,8 +95,10 @@ jobs:
           git apply --whitespace=nowarn "$FIX3_PATCH"
           git apply --check --whitespace=nowarn "$FIX4_PATCH"
           git apply --whitespace=nowarn "$FIX4_PATCH"
-          echo "Applied V2.1 incremental + fix-round-1..4 cleanly (SHA256 verified)."
-          cat "$V2_PATCH" "$INC_PATCH" "$FIX_PATCH" "$FIX2_PATCH" "$FIX3_PATCH" "$FIX4_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.7-v2.1-full.patch"
+          git apply --check --whitespace=nowarn "$FIX5_PATCH"
+          git apply --whitespace=nowarn "$FIX5_PATCH"
+          echo "Applied V2.1 incremental + fix-round-1..5 cleanly (SHA256 verified)."
+          cat "$V2_PATCH" "$INC_PATCH" "$FIX_PATCH" "$FIX2_PATCH" "$FIX3_PATCH" "$FIX4_PATCH" "$FIX5_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.7-v2.1-full.patch"
           echo "SOURCE_DIR=$RUNNER_TEMP/work/src" >> "$GITHUB_ENV"
 
       - name: Build unsigned iOS app (Release)
@@ -129,9 +135,9 @@ jobs:
           ls -lh "$IPA"
           echo "IPA_PATH=$IPA" >> "$GITHUB_ENV"
           EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")
-          echo "Binary MotionBackgroundResolverV2 symbol count:"
+          echo "Binary MotionBackgroundResolverV2 symbol count:" 
           strings "$APP/$EXE" | grep -c "MotionBackgroundResolverV2" || true
-          echo "Binary NcmMotionClientV2 symbol count:"
+          echo "Binary NcmMotionClientV2 symbol count:" 
           strings "$APP/$EXE" | grep -c "NcmMotionClientV2" || true
 
       - name: Publish IPA and build log to rolling pre-release
@@ -139,7 +145,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          RELEASE_NOTES="V2.1 在 V2 整页动态背景之上叠加：① 歌词纯梯队整首选源不跨源拼接翻译：网易真翻译→QQ 真翻译→原词，50% 真翻译门槛过滤假翻译（Build 6 起自动模式不再请求 AM，歌词源菜单手动选源保留；歌词磁盘缓存版本升 v5，旧无翻译缓存上线自动重查覆盖，离线照常用）；② 歌单/我喜欢的音乐右下角「回到当前播放」胶囊修复点击跳转（在内部 ScrollViewReader 作用域内 scrollTo，保留胶囊样式与当前行可见自动隐藏，切歌自动跟随且手动滑屏短暂挂起不抢屏）；③ 手机主歌词 27-30pt、句内行距与 16pt medium 翻译、均衡断行且静态与逐字点亮层完全对齐；④ 背景律动三档开关（柔和=原版、适中默认、明显，歌词页只动色彩与光斑形态不闪亮度）。独立 pre-release 不影响旧版发布。上游基线 1e8deb6 (0.1.7)。"
+          RELEASE_NOTES="Build 7（fix-round-5）在 Build 6 之上新增/改进：① 专辑、歌单、歌手三详情页背景改为样式 A（保留原头部布局，浓郁保色相深底 + 上半屏封面模糊色晕向下渐隐融开 + 白字可读，原交叉淡入保留，不动播放页动态视频与鼓点律动）；② 播放页「···」菜单新增「分享歌词」（默认选中当前播放句起最多 3 句，点起点再点终点选连续区间最多 8 句，支持附带翻译开关，ImageRenderer 预取封面出图 + 系统 ShareLink 分享，无新增权限）；③ 待播清单支持左滑删除（默认非编辑态左滑移除，顶部「排序」进入拖拽排序）与「清空」按钮（二次确认，仅清当前歌之后的待播，保留当前正在播放歌曲，FM 模式禁用）；④ 评论看不到问题修复（评论源不再受聚合曲库开关误伤；初始平台无评论能力时自动落到支持评论的平台；自动加载失败自动顺延下一可用评论平台且用显式平台 scope 防负数 ID 路由漂移，手动切换平台尊重用户选择；平台切换改为带文字的胶囊按钮并提示可换源；评论区补空态兜底 loading）；⑤ 保留 Build 6 已验收：自动歌词梯队网易真翻译→QQ 真翻译→原词（无 AM 自动源，手动源菜单保留，歌词缓存 v5）、歌单定位胶囊在 ScrollViewReader 作用域内 scrollTo、手机 27-30pt 主词与翻译排版、背景律动三档开关。独立 pre-release 不影响旧版发布。上游基线 1e8deb6 (0.1.7)。"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
               --title "Coda iOS V2.1 歌词与律动增强版" \
