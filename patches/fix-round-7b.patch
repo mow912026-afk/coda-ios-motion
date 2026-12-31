@@ -1,0 +1,91 @@
+diff --git a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
+index e08a177b4bee1040308023c89b7f21609043fc10..b35a2778c3786d24a0cf147d6932f2b37a1e0b3f 100644
+--- a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
++++ b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
+@@ -121,7 +121,7 @@ actor DetailArtworkProvider {
+                                   format: .RGBA8, colorSpace: colorSpace)
+         }
+         // Style B+ surface from the same decoded image: dominant RGB bin → OKLCH.
+-        var immersive = (red: baseR, green: baseG, blue: baseB)
++        var immersive = DetailArtworkPalette.immersiveSurface(red: red, green: green, blue: blue)
+         if let dominant = DetailArtworkPalette.dominantColor(from: cgImage) {
+             immersive = DetailArtworkPalette.immersiveSurface(red: dominant.red, green: dominant.green, blue: dominant.blue)
+         }
+@@ -273,12 +273,9 @@ struct DetailArtworkBackground: ViewModifier {
+     private func artworkLayer(_ palette: DetailArtworkAssets, size: CGSize) -> some View {
+         ZStack {
+             if effectiveStyle == .immersive {
+-                // Pure surface, with a barely-there vertical deepening that starts
+-                // exactly at the surface so the header's melt has no seam.
++                // Pure flat surface: any extra gradient would seam against the
++                // header's solid surface colour.
+                 palette.immersiveBackground
+-                LinearGradient(colors: [Color.clear, Color.black.opacity(0.12)],
+-                               startPoint: .top, endPoint: .bottom)
+-                    .allowsHitTesting(false)
+             } else {
+                 palette.background
+                 if let image = palette.blurredImage {
+diff --git a/Sources/Coda/Features/Detail/DetailArtworkPalette.swift b/Sources/Coda/Features/Detail/DetailArtworkPalette.swift
+index 480d1f0f1c04d63113bd856e999398337b73f0a6..cd90e2581fcad703989c9d06773cde7cb7071fb8 100644
+--- a/Sources/Coda/Features/Detail/DetailArtworkPalette.swift
++++ b/Sources/Coda/Features/Detail/DetailArtworkPalette.swift
+@@ -58,21 +58,20 @@ enum DetailArtworkPalette {
+     }
+ 
+     /// Rebuild the dominant colour as a dark, hue-preserving OKLCH surface.
+-    /// L = 0.24 + 0.06 × sourceL keeps a monotonic light/dark personality in a
+-    /// safe band; a measured white-text contrast fallback darkens further if a
+-    /// neon hue still reads too bright. Yellow is nudged toward orange so it
+-    /// does not settle into a dirty olive.
++    /// L = 0.32 + 0.07 × sourceL lifts the surface out of the near-#26 grey band
++    /// (typical L 0.34–0.36, sRGB ~#38–#3e) while keeping white text >= 9:1 via
++    /// the contrast guard. Yellow leans slightly orange to avoid olive.
+     static func immersiveSurface(red: Double, green: Double, blue: Double) -> (red: Double, green: Double, blue: Double) {
+         var (l, c, h) = oklchFromSRGB(red, green, blue)
+         let sourceL = l
+-        l = 0.24 + 0.06 * sourceL
++        l = 0.32 + 0.07 * sourceL
+         // Yellow band (~0.18–0.30 turn in OKLCH hue) leans orange to avoid olive.
+         if h > 0.16 && h < 0.32 { h -= 0.045 }
+-        c = min(c, 0.16)
++        c = min(c * 1.12, 0.16)
+         var rgb = gamutMap(l: l, c: c, h: h)
+-        // White text must keep ≥ 8:1; darken L until it does (neon safety net).
++        // White text must keep ≥ 9:1; darken L until it does (neon safety net).
+         var guardCount = 0
+-        while whiteContrast(rgb) < 8 && l > 0.12 && guardCount < 24 {
++        while whiteContrast(rgb) < 9 && l > 0.16 && guardCount < 32 {
+             l -= 0.01
+             rgb = gamutMap(l: l, c: c, h: h)
+             guardCount += 1
+diff --git a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift b/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
+index aea208fc59ca6cbd483d2e1a9d1c783e79f46d71..6cd23d827e1f828208f9a2629e31dfae844c1838 100644
+--- a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
++++ b/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
+@@ -214,8 +214,10 @@ final class MotionCoverContainerView: UIView {
+     override init(frame: CGRect) {
+         super.init(frame: frame)
+         isUserInteractionEnabled = false
++        insetsLayoutMarginsFromSafeArea = false
+         layer.addSublayer(baseLayer)
+         videoContainer.isUserInteractionEnabled = false
++        videoContainer.insetsLayoutMarginsFromSafeArea = false
+         addSubview(videoContainer)
+         // The bottom melt: opaque through 58%, gone by 97% (V2 stops).
+         maskLayer.colors = [UIColor.black.cgColor, UIColor.black.withAlphaComponent(0.82).cgColor,
+diff --git a/Sources/Coda/Features/Player/NowPlayingView.swift b/Sources/Coda/Features/Player/NowPlayingView.swift
+index 7412914981a4587630b1b708c7d963765e8bca80..f119f28835fd69e706b952b4bb6758e226b8c05f 100644
+--- a/Sources/Coda/Features/Player/NowPlayingView.swift
++++ b/Sources/Coda/Features/Player/NowPlayingView.swift
+@@ -238,6 +238,10 @@ struct NowPlayingView: View {
+                                           onDissolveComplete: { motionCover.dissolveFinished() })
+                         .opacity(immersive ? 1 : 0)
+                         .animation(.easeInOut(duration: 0.45), value: immersive)
++                        // Full-bleed like Build 7: video reaches status bar and bottom edge.
++                        .ignoresSafeArea()
++                        .allowsHitTesting(false)
++                        .accessibilityHidden(true)
+                 }
+             }
+             #endif
