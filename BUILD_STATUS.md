@@ -1,10 +1,10 @@
 # Build Status
 
-- state: RUNNING (V2.1): xcodebuild succeeded! Packaging and uploading IPA...
+- state: SUCCESS (V2.1): unsigned IPA uploaded to pre-release tag ios-v2.1-dev -> Coda-iOS-0.1.7-v2.1-motion.ipa
 - run_id: 52965804533
 - run_number: 13
 - commit: 6a028f1d25dc0828d6cd41ef9fc09c9089cf5005
-- updated_utc: 2026-12-31T12:45:11Z
+- updated_utc: 2026-12-31T12:47:46Z
 - run_url: https://github.com/mow912026-afk/coda-ios-motion/actions/runs/52965804533
 
 ## Compile errors (first 60)
