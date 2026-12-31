@@ -9,7 +9,7 @@ index 260d2ff..0ec6052 100644
 -        var results: [LyricsCandidate] = []
 -        func fetch(id: String, matchedByID: Bool) async {
 -            guard results.count < 2 else { return }
--            let path = "\(id).ttml"
+-            let path = Folder.appleMusic.rawValue + "/\(id).ttml"
 -            guard let ttml = try? await file(path: path),
 -                  let found = candidate(ttml: ttml, id: id, track: track, matchedByID: matchedByID)
 -            else { return }
@@ -307,7 +307,7 @@ index 0d35ca0..3faa762 100644
  #endif
 +
 +
-extension Notification.Name {
++extension Notification.Name {
 +    /// Posted by the playlist locator to perform a `scrollTo` inside the inner
 +    /// `ScrollViewReader` that actually wraps the track rows' ScrollView.
 +    static let playlistLocatorScrollToRow = Notification.Name("CodaPlaylistLocatorScrollToRow")
