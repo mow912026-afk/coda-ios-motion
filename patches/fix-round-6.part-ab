@@ -1,0 +1,604 @@
++                    SkeletonView(cornerRadius: 0)
++                        .frame(width: width, height: width)
++                } else {
++                    CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false)
++                        .frame(width: width, height: width)
++                        .scaleEffect(scale, anchor: .top)
++                        .clipped()
++                }
++
++                // Melt into the surface; the solid zone starts a measured 30pt
++                // above the title block's top so white text never sits on art.
++                LinearGradient(stops: meltStops(width: width), startPoint: .top, endPoint: .bottom)
++                    .frame(width: width, height: width)
++                    .allowsHitTesting(false)
++
++                // Adaptive top scrim: white status-bar / nav icons keep ≥ 3:1.
++                VStack(spacing: 0) {
++                    LinearGradient(colors: [Color.black.opacity(scrimAlpha), Color.clear],
++                                   startPoint: .top, endPoint: .bottom)
++                        .frame(height: 110)
++                    Spacer(minLength: 0)
++                }
++                .frame(width: width, height: width)
++                .allowsHitTesting(false)
++
++                textBlock
++                    .padding(.horizontal, Theme.Spacing.phonePage)
++                    .padding(.bottom, Theme.Spacing.component)
++            }
++            .frame(width: width, height: width)
++            .clipped()
++            .onAppear { if restMinY == nil { restMinY = minY } }
++        }
++        .aspectRatio(1, contentMode: .fit)
++    }
++
++    private var textBlock: some View {
++        VStack(alignment: .leading, spacing: Theme.Spacing.small) {
++            if isLoading {
++                SkeletonView(cornerRadius: 4)
++                    .frame(width: 220, height: 26)
++            } else {
++                Text(title)
++                    .font(Theme.Typography.detailTitle)
++                    .foregroundStyle(.white)
++                    .lineLimit(2)
++                    .minimumScaleFactor(0.8)
++                    .accessibilityAddTraits(.isHeader)
++                    // The existing bar machinery shows the inline album title once
++                    // this scrolls out — no custom scroll listener needed.
++                    .appMainTitle()
++            }
++            HStack(spacing: Theme.Spacing.small) {
++                if let avatarURL {
++                    CachedAsyncImage(url: avatarURL.resizedImageURL(80), animated: false) {
++                        Image(systemName: "person.crop.circle.fill")
++                            .resizable().foregroundStyle(.white.opacity(0.7))
++                    }
++                    .frame(width: 24, height: 24)
++                    .clipShape(Circle())
++                }
++                Text(subtitle)
++                    .font(Theme.Typography.secondary)
++                    .foregroundStyle(.white.opacity(0.85))
++                    .lineLimit(1)
++            }
++            Text(metadataText)
++                .font(Theme.Typography.secondary.weight(.medium))
++                .foregroundStyle(.white.opacity(0.6))
++                .lineLimit(1)
++                .minimumScaleFactor(0.8)
++        }
++        .frame(maxWidth: .infinity, alignment: .leading)
++        .background {
++            GeometryReader { g in
++                Color.clear
++                    .onAppear { textBlockHeight = g.size.height }
++                    .onChange(of: g.size.height) { textBlockHeight = $0 }
++            }
++        }
++    }
++
++    /// Gradient stops in fractions of the cover height. The solid zone begins
++    /// 30pt above the measured text block top, so the title always lands on
++    /// ≥ 0.92 surface regardless of one or two lines.
++    private func meltStops(width: CGFloat) -> [Gradient.Stop] {
++        let blockTop = width - textBlockHeight - Theme.Spacing.component
++        let solidY = max(width * 0.5, blockTop - 30)
++        let solid = min(0.92, solidY / max(1, width))
++        let rampStart = max(0.30, solid - 0.24)
++        return [
++            .init(color: surface.opacity(0), location: 0),
++            .init(color: surface.opacity(0), location: rampStart),
++            .init(color: surface.opacity(0.86), location: solid),
++            .init(color: surface, location: min(1, solid + 0.08)),
++            .init(color: surface, location: 1)
++        ]
++    }
++}
++
++/// Lets the album cover reach the screen's top edge (under the status bar) so
++/// the immersive header has no plain gap above it. Applied at the AlbumDetailView
++/// call site only; the shared collection page is untouched.
++struct AlbumImmersiveTopInset: ViewModifier {
++    let enabled: Bool
++    @ViewBuilder
++    func body(content: Content) -> some View {
++        if enabled {
++            content.ignoresSafeArea(.container, edges: .top)
++        } else {
++            content
++        }
++    }
++}
++#endif
+\ No newline at end of file
+diff --git a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
+index f4d6c14040589988a815614642728ef4f40928c4..e08a177b4bee1040308023c89b7f21609043fc10 100644
+--- a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
++++ b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
+@@ -14,22 +14,39 @@ final class DetailArtworkAssets: @unchecked Sendable {
+     let blue: Double
+     let isDark: Bool
+     let blurredImage: CGImage?
++    /// Style B+ immersive surface (OKLCH dominant colour), computed in the same
++    /// pass as the style A base so one URL decode serves both styles.
++    let immersiveRed: Double
++    let immersiveGreen: Double
++    let immersiveBlue: Double
++    /// Mean luminance of the cover's top strip (adaptive header scrim).
++    let topLuminance: Double
+ 
+-    init(red: Double, green: Double, blue: Double, isDark: Bool, blurredImage: CGImage?) {
++    init(red: Double, green: Double, blue: Double, isDark: Bool, blurredImage: CGImage?,
++         immersiveRed: Double, immersiveGreen: Double, immersiveBlue: Double,
++         topLuminance: Double = 0) {
+         self.red = red
+         self.green = green
+         self.blue = blue
+         self.isDark = isDark
+         self.blurredImage = blurredImage
++        self.immersiveRed = immersiveRed
++        self.immersiveGreen = immersiveGreen
++        self.immersiveBlue = immersiveBlue
++        self.topLuminance = topLuminance
+     }
+ 
+     static func fallback(dark: Bool) -> DetailArtworkAssets {
+         let value = dark ? 0.16 : 0.88
+         return DetailArtworkAssets(red: value, green: value, blue: value,
+-                                       isDark: dark, blurredImage: nil)
++                                       isDark: dark, blurredImage: nil,
++                                       immersiveRed: value, immersiveGreen: value, immersiveBlue: value)
+     }
+ 
+     var background: Color { Color(.sRGB, red: red, green: green, blue: blue, opacity: 1) }
++    var immersiveBackground: Color {
++        Color(.sRGB, red: immersiveRed, green: immersiveGreen, blue: immersiveBlue, opacity: 1)
++    }
+ }
+ 
+ actor DetailArtworkProvider {
+@@ -103,9 +120,17 @@ actor DetailArtworkProvider {
+             context.createCGImage($0.cropped(to: image.extent.integral), from: image.extent.integral,
+                                   format: .RGBA8, colorSpace: colorSpace)
+         }
++        // Style B+ surface from the same decoded image: dominant RGB bin → OKLCH.
++        var immersive = (red: baseR, green: baseG, blue: baseB)
++        if let dominant = DetailArtworkPalette.dominantColor(from: cgImage) {
++            immersive = DetailArtworkPalette.immersiveSurface(red: dominant.red, green: dominant.green, blue: dominant.blue)
++        }
++        let topLuminance = DetailArtworkPalette.topStripLuminance(from: cgImage)
+         // Always a dark page with white foreground text.
+         let assets = DetailArtworkAssets(red: baseR, green: baseG, blue: baseB,
+-                                         isDark: true, blurredImage: blurred)
++                                         isDark: true, blurredImage: blurred,
++                                         immersiveRed: immersive.red, immersiveGreen: immersive.green,
++                                         immersiveBlue: immersive.blue, topLuminance: topLuminance)
+         cache.setObject(Box(assets), forKey: url as NSURL,
+                         cost: blurred.map { $0.width * $0.height * 4 } ?? 0)
+         return assets
+@@ -150,8 +175,15 @@ actor DetailArtworkProvider {
+ }
+ 
+ struct DetailArtworkBackground: ViewModifier {
++    /// `.styleA` is the accepted frosted-glass look (blurred art over a dark
++    /// base). `.immersive` is the album page's pure OKLCH surface that the
++    /// full-bleed header melts into — no blur layer, so there is no seam.
++    enum Style { case styleA, immersive }
++
+     let artworkURL: String?
+     var enabled = true
++    // `var` (not `let`) so the memberwise initializer accepts a style argument.
++    var style: Style = .styleA
+     @Environment(\.colorScheme) private var systemScheme
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+     @State private var assets: DetailArtworkAssets?
+@@ -167,6 +199,19 @@ struct DetailArtworkBackground: ViewModifier {
+         enabled && phoneLayout.isEnabled
+     }
+ 
++    /// The immersive layout is iOS-only; a narrow Mac window must never get it.
++    private var effectiveStyle: Style {
++        #if os(iOS)
++        return style
++        #else
++        return .styleA
++        #endif
++    }
++
++    private var surface: Color {
++        effectiveStyle == .immersive ? palette.immersiveBackground : palette.background
++    }
++
+     func body(content: Content) -> some View {
+         content
+             .background {
+@@ -193,7 +238,7 @@ struct DetailArtworkBackground: ViewModifier {
+                 }
+             }
+             .preference(key: AppPageBackgroundKey.self,
+-                        value: usesArtworkBackground ? palette.background : nil)
++                        value: usesArtworkBackground ? surface : nil)
+             .environment(\.colorScheme, usesArtworkBackground ? .dark : systemScheme)
+             #if os(iOS)
+             .modifier(LegacyBarColorScheme(scheme: usesArtworkBackground ? .dark : systemScheme))
+@@ -227,25 +272,34 @@ struct DetailArtworkBackground: ViewModifier {
+ 
+     private func artworkLayer(_ palette: DetailArtworkAssets, size: CGSize) -> some View {
+         ZStack {
+-            palette.background
+-            if let image = palette.blurredImage {
+-                Image(decorative: image, scale: 1)
+-                    .resizable().scaledToFill()
+-                    .frame(width: size.width, height: size.height)
+-                    .saturation(1.2)
+-                    .opacity(0.62)
+-                    .mask {
+-                        LinearGradient(stops: [
+-                            .init(color: .black.opacity(1), location: 0),
+-                            .init(color: .black.opacity(0.88), location: 0.16),
+-                            .init(color: .black.opacity(0.42), location: 0.38),
+-                            .init(color: .black.opacity(0), location: 0.62),
+-                            .init(color: .black.opacity(0), location: 1)
+-                        ], startPoint: .top, endPoint: .bottom)
+-                    }
++            if effectiveStyle == .immersive {
++                // Pure surface, with a barely-there vertical deepening that starts
++                // exactly at the surface so the header's melt has no seam.
++                palette.immersiveBackground
++                LinearGradient(colors: [Color.clear, Color.black.opacity(0.12)],
++                               startPoint: .top, endPoint: .bottom)
++                    .allowsHitTesting(false)
++            } else {
++                palette.background
++                if let image = palette.blurredImage {
++                    Image(decorative: image, scale: 1)
++                        .resizable().scaledToFill()
++                        .frame(width: size.width, height: size.height)
++                        .saturation(1.2)
++                        .opacity(0.62)
++                        .mask {
++                            LinearGradient(stops: [
++                                .init(color: .black.opacity(1), location: 0),
++                                .init(color: .black.opacity(0.88), location: 0.16),
++                                .init(color: .black.opacity(0.42), location: 0.38),
++                                .init(color: .black.opacity(0), location: 0.62),
++                                .init(color: .black.opacity(0), location: 1)
++                            ], startPoint: .top, endPoint: .bottom)
++                        }
++                }
++                LinearGradient(colors: [Color.black.opacity(0.18), Color.clear], startPoint: .top, endPoint: .center)
++                    .allowsHitTesting(false)
+             }
+-            LinearGradient(colors: [Color.black.opacity(0.18), Color.clear], startPoint: .top, endPoint: .center)
+-                .allowsHitTesting(false)
+         }
+         .frame(width: size.width, height: size.height)
+         .clipped()
+diff --git a/Sources/Coda/Features/Detail/DetailArtworkPalette.swift b/Sources/Coda/Features/Detail/DetailArtworkPalette.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..480d1f0f1c04d63113bd856e999398337b73f0a6
+--- /dev/null
++++ b/Sources/Coda/Features/Detail/DetailArtworkPalette.swift
+@@ -0,0 +1,182 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Dominant-colour extraction adapted from Miulu's ArtworkBackdropPalette.swift
++// (GPL-3.0-only, combined under AGPL-3.0 §13). OKLCH math adapted from matinee's
++// Artwork.swift (MIT). See ThirdPartyNotices/Miulu.md and ThirdPartyNotices/matinee.md.
++//
++// Every result crosses the SwiftUI task boundary as plain scalars on a
++// reference-backed type: SIMD3<Double> in a task result aborts on device
++// runtimes (see DetailArtworkBackground.swift header note).
++import CoreGraphics
++import Foundation
++
++enum DetailArtworkPalette {
++    /// Miulu's proven extraction: 72×72 sample, 4-bit-per-channel RGB bins,
++    /// score = pixelCount × (0.72 + meanChroma × 1.45), shadows/highlights
++    /// excluded. The highest-scoring bin's mean is the dominant colour. Count
++    /// weighting means a lone neon pixel cannot beat a large grey field, and
++    /// two half-and-half hues pick the larger bin instead of mixing to khaki.
++    static func dominantColor(from image: CGImage) -> (red: Double, green: Double, blue: Double)? {
++        let side = 72
++        let bytesPerPixel = 4
++        let bytesPerRow = side * bytesPerPixel
++        var pixels = [UInt8](repeating: 0, count: side * bytesPerRow)
++        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
++              let context = CGContext(data: &pixels, width: side, height: side,
++                                      bitsPerComponent: 8, bytesPerRow: bytesPerRow,
++                                      space: colorSpace,
++                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
++                                          | CGBitmapInfo.byteOrder32Big.rawValue) else { return nil }
++        context.interpolationQuality = .medium
++        context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
++
++        struct Accumulator { var red = 0.0, green = 0.0, blue = 0.0, chroma = 0.0, count = 0.0 }
++        var bins: [Int: Accumulator] = [:]
++        bins.reserveCapacity(512)
++        for offset in stride(from: 0, to: pixels.count, by: bytesPerPixel) {
++            let alpha = Double(pixels[offset + 3]) / 255
++            guard alpha >= 0.35 else { continue }
++            let red = min(Double(pixels[offset]) / 255 / alpha, 1)
++            let green = min(Double(pixels[offset + 1]) / 255 / alpha, 1)
++            let blue = min(Double(pixels[offset + 2]) / 255 / alpha, 1)
++            let maximum = max(red, max(green, blue))
++            let minimum = min(red, min(green, blue))
++            let luma = red * 0.2126 + green * 0.7152 + blue * 0.0722
++            // Pure shadows / highlights describe lighting, not the cover's chroma.
++            guard maximum >= 0.08, luma >= 0.035,
++                  !(luma > 0.92 && maximum - minimum < 0.16) else { continue }
++            let key = (min(Int(red * 15), 15) << 8) | (min(Int(green * 15), 15) << 4) | min(Int(blue * 15), 15)
++            var acc = bins[key] ?? Accumulator()
++            acc.red += red; acc.green += green; acc.blue += blue
++            acc.chroma += maximum - minimum; acc.count += 1
++            bins[key] = acc
++        }
++        guard let best = bins.values.max(by: { lhs, rhs in
++            lhs.count * (0.72 + (lhs.chroma / lhs.count) * 1.45)
++                < rhs.count * (0.72 + (rhs.chroma / rhs.count) * 1.45)
++        }), best.count > 0 else { return nil }
++        return (best.red / best.count, best.green / best.count, best.blue / best.count)
++    }
++
++    /// Rebuild the dominant colour as a dark, hue-preserving OKLCH surface.
++    /// L = 0.24 + 0.06 × sourceL keeps a monotonic light/dark personality in a
++    /// safe band; a measured white-text contrast fallback darkens further if a
++    /// neon hue still reads too bright. Yellow is nudged toward orange so it
++    /// does not settle into a dirty olive.
++    static func immersiveSurface(red: Double, green: Double, blue: Double) -> (red: Double, green: Double, blue: Double) {
++        var (l, c, h) = oklchFromSRGB(red, green, blue)
++        let sourceL = l
++        l = 0.24 + 0.06 * sourceL
++        // Yellow band (~0.18–0.30 turn in OKLCH hue) leans orange to avoid olive.
++        if h > 0.16 && h < 0.32 { h -= 0.045 }
++        c = min(c, 0.16)
++        var rgb = gamutMap(l: l, c: c, h: h)
++        // White text must keep ≥ 8:1; darken L until it does (neon safety net).
++        var guardCount = 0
++        while whiteContrast(rgb) < 8 && l > 0.12 && guardCount < 24 {
++            l -= 0.01
++            rgb = gamutMap(l: l, c: c, h: h)
++            guardCount += 1
++        }
++        return rgb
++    }
++
++    static func whiteContrast(_ rgb: (red: Double, green: Double, blue: Double)) -> Double {
++        let lin = [rgb.red, rgb.green, rgb.blue].map { srgbToLinear($0) }
++        let luminance = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
++        return 1.05 / (luminance + 0.05)
++    }
++
++    /// Mean relative luminance of the cover's top strip, so the header can darken
++    /// its top scrim until white status-bar / navigation icons keep ≥ 3:1.
++    static func topStripLuminance(from image: CGImage) -> Double {
++        let width = 64
++        let height = 8
++        let stripHeight = max(1, image.height / 10)
++        // CGImage.cropping uses a top-left origin: y = 0 is the cover's top edge.
++        guard let strip = image.cropping(to: CGRect(x: 0, y: 0, width: image.width, height: stripHeight)) else { return 0 }
++        var pixels = [UInt8](repeating: 0, count: width * height * 4)
++        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
++              let context = CGContext(data: &pixels, width: width, height: height,
++                                      bitsPerComponent: 8, bytesPerRow: width * 4,
++                                      space: colorSpace,
++                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
++                                          | CGBitmapInfo.byteOrder32Big.rawValue) else { return 0 }
++        context.interpolationQuality = .medium
++        context.draw(strip, in: CGRect(x: 0, y: 0, width: width, height: height))
++        var total = 0.0
++        var count = 0.0
++        for offset in stride(from: 0, to: pixels.count, by: 4) {
++            let r = Double(pixels[offset]) / 255
++            let g = Double(pixels[offset + 1]) / 255
++            let b = Double(pixels[offset + 2]) / 255
++            total += 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b)
++            count += 1
++        }
++        return count > 0 ? total / count : 0
++    }
++
++    /// Black scrim alpha that brings white icons to ≥ 3:1 over a top strip of the
++    /// given luminance. Kept in [0.28, 0.6] so dark covers keep the light V2 veil.
++    static func topScrimAlpha(topLuminance: Double) -> Double {
++        guard topLuminance > 0.30 else { return 0.28 }
++        let needed = 1 - pow(0.30 / topLuminance, 1 / 2.2)
++        return min(0.6, max(0.28, needed))
++    }
++
++    // MARK: - OKLCH (scalar, matinee-derived)
++
++    static func oklchFromSRGB(_ r: Double, _ g: Double, _ b: Double) -> (l: Double, c: Double, h: Double) {
++        let lr = srgbToLinear(r), lg = srgbToLinear(g), lb = srgbToLinear(b)
++        let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb
++        let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb
++        let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb
++        let l_ = cbrt(l), m_ = cbrt(m), s_ = cbrt(s)
++        let labL = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
++        let labA = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
++        let labB = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
++        let c = (labA * labA + labB * labB).squareRoot()
++        var h = atan2(labB, labA) / (2 * .pi)
++        if h < 0 { h += 1 }
++        return (labL, c, h)
++    }
++
++    static func srgbFromOKLCH(l: Double, c: Double, h: Double) -> (red: Double, green: Double, blue: Double) {
++        let angle = h * 2 * .pi
++        let a = c * cos(angle), b = c * sin(angle)
++        let l_ = l + 0.3963377774 * a + 0.2158037573 * b
++        let m_ = l - 0.1055613458 * a - 0.0638541728 * b
++        let s_ = l - 0.0894841775 * a - 1.2914855480 * b
++        let lc = l_ * l_ * l_, mc = m_ * m_ * m_, sc = s_ * s_ * s_
++        let lr = +4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc
++        let lg = -1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc
++        let lb = -0.0041960863 * lc - 0.7034186147 * mc + 1.7076147010 * sc
++        return (linearToSRGB(lr), linearToSRGB(lg), linearToSRGB(lb))
++    }
++
++    /// Reduce chroma until the colour fits sRGB (matinee's c* = 0.94 loop).
++    static func gamutMap(l: Double, c: Double, h: Double) -> (red: Double, green: Double, blue: Double) {
++        var chroma = c
++        var rgb = srgbFromOKLCH(l: l, c: chroma, h: h)
++        var guardCount = 0
++        while !inGamut(rgb) && chroma > 0 && guardCount < 64 {
++            chroma *= 0.94
++            rgb = srgbFromOKLCH(l: l, c: chroma, h: h)
++            guardCount += 1
++        }
++        return (min(max(rgb.red, 0), 1), min(max(rgb.green, 0), 1), min(max(rgb.blue, 0), 1))
++    }
++
++    private static func inGamut(_ rgb: (red: Double, green: Double, blue: Double)) -> Bool {
++        rgb.red >= -0.001 && rgb.red <= 1.001 && rgb.green >= -0.001 && rgb.green <= 1.001
++            && rgb.blue >= -0.001 && rgb.blue <= 1.001
++    }
++
++    private static func srgbToLinear(_ v: Double) -> Double {
++        v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
++    }
++
++    private static func linearToSRGB(_ v: Double) -> Double {
++        let clamped = min(max(v, 0), 1)
++        return clamped <= 0.0031308 ? clamped * 12.92 : 1.055 * pow(clamped, 1 / 2.4) - 0.055
++    }
++}
+\ No newline at end of file
+diff --git a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift b/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
+index 4d843d4397cc90ca2491ca0f32879eefdf1c0f26..aea208fc59ca6cbd483d2e1a9d1c783e79f46d71 100644
+--- a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
++++ b/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
+@@ -1,6 +1,8 @@
+ #if os(iOS)
+ import AVFoundation
++import QuartzCore
+ import SwiftUI
++import UIKit
+ 
+ /// A motion cover on disk and the colour the page continues in below it.
+ struct MotionCover: Equatable {
+@@ -33,96 +35,322 @@ struct MotionCover: Equatable {
+     }
+ }
+ 
+-/// The motion cover of the song that is playing: nil until it is matched and
+-/// saved, so the page starts with the still cover.
++/// Drives the motion-cover handoff (plan C) through the pure reducer. The view
++/// reads `displayed` / `incoming` / `dissolving`; the still cover and the fluid
++/// background read `screenHasMotion` (is there motion on screen), never a
++/// per-track readiness, so a held old video keeps the page immersive.
+ @MainActor
+ final class MotionCoverModel: ObservableObject {
+-    @Published private(set) var cover: MotionCover?
+-    @Published private var isReady = false
+-    private var album: AlbumRef?
+-    /// Runs inside the view's task; a track change cancels the wait, not the
+-    /// lookup itself. V2 resolves from Apple Music, NetEase and QQ (cached first).
++    @Published private(set) var displayed: MotionCover?
++    @Published private(set) var incoming: MotionCover?
++    @Published private(set) var incomingReady = false
++    @Published private(set) var dissolving = false
++    @Published private(set) var screenHasMotion = false
++
++    private var state = MotionHandoffReducer.State()
++    private var covers: [URL: MotionCover] = [:]
++    private var lookupTask: Task<Void, Never>?
++    private var holdTask: Task<Void, Never>?
++    private var firstFrameTask: Task<Void, Never>?
++    private var prefetchTask: Task<Void, Never>?
++    private var prefetchInFlight: Set<Int> = []
++    private var currentTrack: Track?
++
++    /// Runs inside the view's task. A track change cancels the wait, not the
++    /// shared lookup/download (those finish into the disk cache regardless).
+     func load(_ track: Track?) async {
+-        guard let track else { album = nil; return show(nil) }
+-        let saved = await MotionBackgroundResolverV2.cached(for: track)
+-        album = track.album
+-        // The next song of the album keeps the video running.
+-        if let saved, saved == cover?.url { return objectWillChange.send() }
+-        show(nil)
+-        if saved == nil {
+-            // Skipping through songs should not search for each of them.
+-            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
++        currentTrack = track
++        guard let track else {
++            apply(.select(trackID: nil, cachedURL: nil, prefetchInFlight: false))
++            return
+         }
+-        guard let url = await MotionBackgroundResolverV2.video(for: track), !Task.isCancelled else { return }
+-        let loaded = await MotionCover.load(url)
++        let cached = await MotionBackgroundResolverV2.cached(for: track)
+         guard !Task.isCancelled else { return }
+-        show(loaded)
++        apply(.select(trackID: track.id, cachedURL: cached,
++                      prefetchInFlight: prefetchInFlight.contains(track.id)))
+     }
+ 
+-    /// Whether the video can stand in for this song's cover right now; false
+-    /// for the moment between a track change and the lookup it starts.
+-    func isReady(for track: Track?) -> Bool {
+-        isReady && cover != nil && album != nil && album == track?.album
++    /// The player page closed: keep the current cover in place but drop any
++    /// pending incoming so it cannot swap in behind the user.
++    func handleClosed() {
++        prefetchTask?.cancel()
++        apply(.closed)
+     }
+ 
+-    func markReady(_ cover: MotionCover) {
+-        if self.cover == cover { isReady = true }
++    /// C3: warm the next song's video while the player page is foreground, on a
++    /// free unmetered network and a device not saving power. A failed prefetch
++    /// never writes the 2-minute negative cache (isPrefetch), so the real play
++    /// attempt right after is not suppressed.
++    func prefetchNext(_ track: Track?, enabled: Bool, presented: Bool) {
++        guard enabled, presented, let track, track.id != state.currentTrackID,
++              !prefetchInFlight.contains(track.id),
++              QueuePrefetcher.permits(network: DownloadManager.shared.network,
++                                      lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) else { return }
++        prefetchInFlight.insert(track.id)
++        prefetchTask?.cancel()
++        prefetchTask = Task { [weak self] in
++            defer { Task { @MainActor in self?.prefetchInFlight.remove(track.id) } }
++            _ = await MotionBackgroundResolverV2.video(for: track, isPrefetch: true)
++        }
+     }
+ 
+-    private func show(_ cover: MotionCover?) {
+-        guard self.cover != cover else { return }
+-        isReady = false
+-        self.cover = cover
++    func markFirstFrame(_ url: URL) { apply(.firstFrame(url: url)) }
++    func dissolveFinished() { apply(.dissolveFinished) }
++
++    // MARK: - Reducer plumbing
++
++    private func apply(_ event: MotionHandoffReducer.Event) {
++        let effects = MotionHandoffReducer.reduce(&state, event)
++        publish()
++        for effect in effects { run(effect) }
+     }
+-}
+ 
+-/// Motion artwork across the top of the page, dissolving into its own colour
+-/// behind the song title and the controls.
+-struct NowPlayingMotionCover: View {
+-    let cover: MotionCover
+-    let playing: Bool
+-    let onReady: () -> Void
+-
+-    var body: some View {
+-        GeometryReader { geometry in
+-            let width = geometry.size.width
+-            // Apple's phone cut is 3:4; a square video is cropped to it.
+-            let height = min(width * 4 / 3, geometry.size.height)
+-            ZStack(alignment: .top) {
+-                cover.base
+-                LoopingVideo(url: cover.url, playing: playing, onReady: onReady)
+-                    .frame(width: width, height: height)
+-                    .mask {
+-                        LinearGradient(stops: [.init(color: .black, location: 0.58),
+-                                               .init(color: .black.opacity(0.82), location: 0.70),
