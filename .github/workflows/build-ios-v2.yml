@@ -83,6 +83,8 @@ jobs:
           test -f "$FIX7B_PATCH"
           FIX8_PATCH="$GITHUB_WORKSPACE/patches/fix-round-8.patch"
           test -f "$FIX8_PATCH"
+          FIX9_PATCH="$GITHUB_WORKSPACE/patches/fix-round-9.patch"
+          test -f "$FIX9_PATCH"
           INC_SHA="b8c421c442e43c47d325713c2898ee4fdea224162367241cf93ab6b49272ee6f"
           FIX_SHA="fee5cd4116353128bc4bca8400fef5e6819ab2bbc1cf609feadd807cd6b18229"
           FIX2_SHA="f956208220ea21ec8c0bf5a74b344b95679f12ae994f6a2755910b2160888eaa"
@@ -93,10 +95,11 @@ jobs:
           FIX7_SHA="528d5b88f462e07a5636278d9c9db745a4e809f9a2a0455bbf91dcb4268d11a6"
           FIX7B_SHA="3089f69f14ced63524274ff65e7769ee2eca403794ec06a6d72e7363fd72a750"
           FIX8_SHA="cc4016e471603c6ee7f0ee96ca8da5bdaf225c6dc2f46a99db3566ae28b25a37"
+          FIX9_SHA="bc40ecd61a1d35cbf5936ef69dba46202e7a4caebefd9724b64bad22b63c84b6"
           if command -v sha256sum >/dev/null 2>&1; then
-            printf '%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" "$FIX6_SHA" "$FIX6_PATCH" "$FIX7_SHA" "$FIX7_PATCH" "$FIX7B_SHA" "$FIX7B_PATCH" "$FIX8_SHA" "$FIX8_PATCH" | sha256sum -c -
+            printf '%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" "$FIX6_SHA" "$FIX6_PATCH" "$FIX7_SHA" "$FIX7_PATCH" "$FIX7B_SHA" "$FIX7B_PATCH" "$FIX8_SHA" "$FIX8_PATCH" "$FIX9_SHA" "$FIX9_PATCH" | sha256sum -c -
           else
-            printf '%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" "$FIX6_SHA" "$FIX6_PATCH" "$FIX7_SHA" "$FIX7_PATCH" "$FIX7B_SHA" "$FIX7B_PATCH" "$FIX8_SHA" "$FIX8_PATCH" | shasum -a 256 -c -
+            printf '%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" "$FIX6_SHA" "$FIX6_PATCH" "$FIX7_SHA" "$FIX7_PATCH" "$FIX7B_SHA" "$FIX7B_PATCH" "$FIX8_SHA" "$FIX8_PATCH" "$FIX9_SHA" "$FIX9_PATCH" | shasum -a 256 -c -
           fi
           git apply --check --whitespace=nowarn "$INC_PATCH"
           git apply --whitespace=nowarn "$INC_PATCH"
@@ -118,8 +121,10 @@ jobs:
           git apply --whitespace=nowarn "$FIX7B_PATCH"
           git apply --check --whitespace=nowarn "$FIX8_PATCH"
           git apply --whitespace=nowarn "$FIX8_PATCH"
-          echo "Applied V2.1 incremental + fix-round-1..8 (+7b) cleanly (SHA256 verified)."
-          cat "$V2_PATCH" "$INC_PATCH" "$FIX_PATCH" "$FIX2_PATCH" "$FIX3_PATCH" "$FIX4_PATCH" "$FIX5_PATCH" "$FIX6_PATCH" "$FIX7_PATCH" "$FIX7B_PATCH" "$FIX8_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.7-v2.1-full.patch"
+          git apply --check --whitespace=nowarn "$FIX9_PATCH"
+          git apply --whitespace=nowarn "$FIX9_PATCH"
+          echo "Applied V2.1 incremental + fix-round-1..9 (+7b) cleanly (SHA256 verified)."
+          cat "$V2_PATCH" "$INC_PATCH" "$FIX_PATCH" "$FIX2_PATCH" "$FIX3_PATCH" "$FIX4_PATCH" "$FIX5_PATCH" "$FIX6_PATCH" "$FIX7_PATCH" "$FIX7B_PATCH" "$FIX8_PATCH" "$FIX9_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.7-v2.1-full.patch"
           echo "SOURCE_DIR=$RUNNER_TEMP/work/src" >> "$GITHUB_ENV"
 
       - name: Build unsigned iOS app (Release)
@@ -173,7 +178,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          RELEASE_NOTES="Build 10（fix-round-8，版本 0.1.8）在 Build 9（fix-round-7 + 7b）之上专做专辑页重构，不动播放页动效、评论区、歌单页按钮、Mac 端与 MV：① 封面 1:1 正方形不裁切直接拉到屏幕最顶端（ignoresSafeArea 顶部安全区，封面上方零色块留白），状态栏与原生玻璃返回钮浮在封面上；顶部极淡自适应压暗保证图标可读，标题滚出顶部后自动显示 inline 专辑名并恢复导航栏底色；② 去掉手机专辑沉浸页搜索栏（不影响歌单页与 iPad/Mac 旧版头图），保留 20pt 页边距下左 46pt 收藏圆钮 + 中间 46pt 播放胶囊 + 右 46pt 更多圆钮排布，收紧按钮排到曲目列表的间距与 C 样板图对齐，骨架同高；③ 封面框内动效：复用播放页 MotionCoverModel 与 NowPlayingMotionCover（新增默认关闭的 squareCoverMode 开关，播放页调用零变化），静态封面始终垫底、动效首帧就绪后 0.45s 叠化盖上、循环播放；AM/网易/QQ 三源优先级补位与三个来源独立开关、动态封面总开关、系统减弱动态效果设置全部照旧；视频静音循环不影响歌曲声音，退后台或离开页面自动暂停；④ 底色选 C① 静态封面光影向下延伸：只用专辑静态封面原图预模糊处理后融合进深底（固定不随动效帧变），黑白封面锁定冷调银黑（禁棕红禁中灰平涂），彩色封面跟随低饱和主色，封面底部 20% 统一透明 alpha 融边露出连续背景零接缝；⑤ 播放胶囊从写死白底黑字改为 Coda 原生玻璃 compatGlass(interactive: true, in: Capsule()) 白字白图标，与两侧玻璃圆钮同材质。上游基线 1e8deb6 (0.1.7)，Coda 许可 AGPL-3.0。"
+          RELEASE_NOTES="专辑页 A 方案重构（fix-round-9，版本 0.1.8）：① 顶部满宽 3:4 原比例舞台贴物理顶边 y=0，组件默认 squareCoverMode=false 不裁切播放页同款动效（底部融色+base 层+顶部压暗原样保留），底部融进同色 base；标题叠在融色尾带上，歌手/信息/46pt 玻璃三件套在下方同色底上。② 无动效、关动效或系统减弱动态效果时用同一 A 版式：满宽 1:1 静态封面完整贴顶融进同色底，不做小方框；静态底边取色与动效底边同为底部 10% 采样加 MotionCover.readable，双端颜色与动画统一按 motionVisible 驱动，静态↔视频 0.45s 淡入淡出、视频↔视频同帧瞬切无接缝。③ 页面真可点、按钮真有效：头部歌手名/头像点进歌手主页；iPhone 曲目列表副标题歌手名与专辑名做成真跳转链接（多歌手 / 分隔），缺 id（id==0）降级普通文字保留名字，当前所在专辑名降级普通文字避免重复压栈；iPad 与 Mac 列表行维持原纯文本完全不变；收藏、播放胶囊、更多 46pt 玻璃按钮与长按菜单保持原功能。④ 手机沉浸页不加搜索栏；播放页满版动效、歌单页 PlaylistDetailHero、.styleA、评论区、Mac 端与 MV 均未改。补丁经两家首轮独立 AI 审查合并及一家复审（P1 桥接带接缝已修），通过官方 preflight.sh 全链预检。上游基线 1e8deb6 (0.1.7)，Coda 许可 AGPL-3.0。"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
               --title "Coda iOS V2.1 歌词与律动增强版" \
