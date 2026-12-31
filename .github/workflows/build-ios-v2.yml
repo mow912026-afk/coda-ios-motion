@@ -92,7 +92,7 @@ jobs:
           FIX6_SHA="fca4dcd6b8e038918f3c66368cb3035a991480a385e2a9963dc90e22e3601264"
           FIX7_SHA="528d5b88f462e07a5636278d9c9db745a4e809f9a2a0455bbf91dcb4268d11a6"
           FIX7B_SHA="3089f69f14ced63524274ff65e7769ee2eca403794ec06a6d72e7363fd72a750"
-          FIX8_SHA="d1bac38c5d704406a0bd8ddec0654e47d02ffb7a99616376f24cf6fc22a414f3"
+          FIX8_SHA="cc4016e471603c6ee7f0ee96ca8da5bdaf225c6dc2f46a99db3566ae28b25a37"
           if command -v sha256sum >/dev/null 2>&1; then
             printf '%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" "$FIX6_SHA" "$FIX6_PATCH" "$FIX7_SHA" "$FIX7_PATCH" "$FIX7B_SHA" "$FIX7B_PATCH" "$FIX8_SHA" "$FIX8_PATCH" | sha256sum -c -
           else
