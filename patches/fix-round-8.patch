@@ -1,5 +1,5 @@
 diff --git a/Sources/Coda/Features/Detail/AlbumDetailView.swift b/Sources/Coda/Features/Detail/AlbumDetailView.swift
-index fa44134..16a5a71 100644
+index fa44134..a77cead 100644
 --- a/Sources/Coda/Features/Detail/AlbumDetailView.swift
 +++ b/Sources/Coda/Features/Detail/AlbumDetailView.swift
 @@ -16,8 +16,6 @@ struct AlbumDetailView: View {
@@ -30,7 +30,7 @@ index fa44134..16a5a71 100644
                      albumHeader(album)
                  } content: {
                      if !tracks.isEmpty {
-@@ -143,12 +144,14 @@ struct AlbumDetailView: View {
+@@ -143,12 +144,12 @@ struct AlbumDetailView: View {
          .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
          #if os(iOS)
          .navigationBarTitleDisplayMode(.inline)
@@ -44,14 +44,12 @@ index fa44134..16a5a71 100644
 +        // floating glass navigation bar; once the page title scrolls away, the
 +        // bar background returns behind the inline title. iPad keeps legacy layout.
 +        .ignoresSafeArea(edges: phoneLayout.isEnabled ? Edge.Set.top : Edge.Set())
-+        .toolbarBackground(phoneLayout.isEnabled && !appMainTitleHidden
-+                           ? ToolbarBackgroundVisibility.hidden
-+                           : ToolbarBackgroundVisibility.automatic,
++        .toolbarBackground(phoneLayout.isEnabled && !appMainTitleHidden ? .hidden : .automatic,
 +                           for: .navigationBar)
          #endif
      }
  
-@@ -233,6 +236,19 @@ struct AlbumDetailView: View {
+@@ -233,6 +234,19 @@ struct AlbumDetailView: View {
              : "\(tracks.count) 首歌曲 · \(totalDuration)"
      }
  
@@ -71,7 +69,7 @@ index fa44134..16a5a71 100644
      @ViewBuilder
      private func albumHeader(_ album: AlbumDetail) -> some View {
          let metadata = albumMetadataText(album)
-@@ -242,10 +258,9 @@ struct AlbumDetailView: View {
+@@ -242,10 +256,9 @@ struct AlbumDetailView: View {
                  artworkURL: album.picUrl, title: album.name,
                  subtitle: album.artist?.name ?? String(localized: "专辑"),
                  avatarURL: album.artist?.picUrl, metadataText: metadata,
@@ -84,7 +82,7 @@ index fa44134..16a5a71 100644
              .sheet(isPresented: $showFullDescription) { descriptionSheet(album) }
          } else {
              legacyAlbumHeader(album, metadata: metadata)
-@@ -379,10 +394,9 @@ struct AlbumDetailView: View {
+@@ -379,10 +392,9 @@ struct AlbumDetailView: View {
              // centered cover to a full-bleed one.
              AlbumImmersiveHeader(
                  artworkURL: nil, title: "", subtitle: "", avatarURL: nil,
@@ -97,6 +95,7 @@ index fa44134..16a5a71 100644
          } else {
              MusicLibraryHeaderSkeleton()
          }
+
 diff --git a/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift b/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
 index 189a4de..8d0c8c3 100644
 --- a/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
@@ -196,10 +195,6 @@ index 189a4de..8d0c8c3 100644
                  } else {
 -                    // Square frame on square artwork: nothing is cropped.
 -                    CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false)
--                        .frame(width: width, height: width)
--                        .scaleEffect(scale, anchor: .top)
--                        .clipped()
--                }
 +                    ZStack {
 +                        // Square frame on square artwork: static cover is always
 +                        // underneath, so there is no blank or black flash while a
@@ -270,6 +265,7 @@ index 189a4de..8d0c8c3 100644
                  }
                  .disabled(!canPlay)
  
+
 diff --git a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
 index b35a277..b9bfe7d 100644
 --- a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
@@ -547,6 +543,7 @@ index b35a277..b9bfe7d 100644
  }
  
  #if os(iOS)
+
 diff --git a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift b/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
 index 6cd23d8..de8ee5b 100644
 --- a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
