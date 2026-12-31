@@ -1,0 +1,508 @@
+diff --git a/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift b/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
+index ad33747..0e4f9a1 100644
+--- a/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
++++ b/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
+@@ -217,10 +217,13 @@ enum AlternativeLyricsAPI {
+ 
+     /// Tiered automatic resolver (no mid-song source switching):
+     ///   1. NetEase lyrics with a real (>=50% coverage) translation.
+-    ///   2. Apple Music lyrics from AMLL `am-lyrics` with a real translation.
+-    ///   3. QQ Music lyrics with a real translation.
+-    ///   4. No real translation in any of the three: best original lyrics
+-    ///      (Chinese songs keep best-quality original; foreign songs prefer AM -> QQ).
++    ///   2. QQ Music lyrics with a real (>=50% coverage) translation.
++    ///   3. No real translation in either: best original lyrics (QQ preferred
++    ///      for foreign songs, then best-scoring NetEase/QQ/other originals).
++    /// Apple Music (`am-direct` / AMLL `am-lyrics`) is excluded from automatic
++    /// resolution: Apple gates official lyrics behind an AM subscription and
++    /// AMLL's `am-lyrics` coverage proved too sparse in testing. Manual source
++    /// selection is unaffected.
+     static func tieredAutomatic(track: Track, timeout: TimeInterval = 12,
+                                 providers: [LyricsSource] = LyricsSource.providers,
+                                 onChecked: SourceCheck? = nil,
+@@ -228,7 +231,6 @@ enum AlternativeLyricsAPI {
+         var seenSources = Set<LyricsSource>()
+         let uniqueSources = providers.filter { seenSources.insert($0).inserted }
+         let neteaseSource = uniqueSources.first { $0.provider == .netease }
+-        let amKey = "am-direct"
+         let amGeneralKey = "src:" + LyricsSource.amll.rawValue
+ 
+         func list(_ state: TierFetchState) -> [LyricsCandidate] {
+@@ -246,14 +248,13 @@ enum AlternativeLyricsAPI {
+             }
+             return LyricsMatching.best(valid, for: track)
+         }
+-        func bestOriginal(am: [LyricsCandidate], qq: [LyricsCandidate], ne: [LyricsCandidate], others: [LyricsCandidate]) -> LyricsSelection? {
+-            let firstCandidate = ne.first ?? qq.first ?? am.first
++        func bestOriginal(qq: [LyricsCandidate], ne: [LyricsCandidate], others: [LyricsCandidate]) -> LyricsSelection? {
++            let firstCandidate = ne.first ?? qq.first
+             let sampleLines = firstCandidate.map { LyricsParser.parse($0.response, track: track).lines } ?? []
+             if !LyricTranslationQuality.looksChinese(track: track, sampleLines: sampleLines) {
+-                if let s = LyricsMatching.best(am, for: track) { return s }
+                 if let s = LyricsMatching.best(qq, for: track) { return s }
+             }
+-            return LyricsMatching.best(ne + am + qq + others, for: track)
++            return LyricsMatching.best(ne + qq + others, for: track)
+         }
+ 
+         let start = Date()
+@@ -287,26 +288,10 @@ enum AlternativeLyricsAPI {
+                     continuation.yield(TierEvent(key: key, candidates: r, source: source, failed: !has, isTick: false))
+                 }
+             }
++            // Real 0.25 s heartbeat yields a tick on every interval so time
++            // windows (5.5 s / 3.5 s / 8.0 s / 12 s) advance on schedule.
+             group.addTask {
+-                let r = await withTaskGroup(of: [LyricsCandidate]?.self, returning: [LyricsCandidate]?.self) { race in
+-                    race.addTask {
+-                        do { return try await AMLLLyricsAPI.appleMusicCandidates(for: track) }
+-                        catch Failure.noMatch { return [] } catch { return nil }
+-                    }
+-                    race.addTask {
+-                        try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeout) * 1_000_000_000))
+-                        return nil
+-                    }
+-                    let first = await race.next() ?? nil
+-                    race.cancelAll()
+-                    return first
+-                }
+-                continuation.yield(TierEvent(key: amKey, candidates: r, source: nil, failed: r == nil, isTick: false))
+-            }
+-            // Real 0.25 s heartbeat yields a tick on every interval so wait
+-            // windows (5.5 s / 8.0 s / 10.5 s / 13 s) advance on schedule.
+-            group.addTask {
+-                for _ in 0..<60 {
++                for _ in 0..<52 {
+                     if Task.isCancelled { break }
+                     try? await Task.sleep(nanoseconds: 250_000_000)
+                     if Task.isCancelled { break }
+@@ -316,7 +301,6 @@ enum AlternativeLyricsAPI {
+ 
+             var neState = TierFetchState.pending
+             var qqState = TierFetchState.pending
+-            var amState = TierFetchState.pending
+             var amGeneralState = TierFetchState.pending
+             var otherResults: [LyricsCandidate] = []
+             var reportedSources = Set<LyricsSource>()
+@@ -328,8 +312,6 @@ enum AlternativeLyricsAPI {
+             for await event in stream {
+                 if event.isTick {
+                     // Time-driven window checks below run on every heartbeat.
+-                } else if event.key == amKey {
+-                    amState = event.failed ? .failed : .loaded(event.candidates ?? [])
+                 } else if event.key == amGeneralKey {
+                     amGeneralState = event.failed ? .failed : .loaded(event.candidates ?? [])
+                 } else if let src = event.source {
+@@ -344,13 +326,13 @@ enum AlternativeLyricsAPI {
+                     }
+                 }
+ 
+-                // Combined AMLL availability: true as soon as either AM route has
+-                // lyrics, false only once both AM routes have settled empty.
++                // Report AMLL catalog availability from the regular `.amll` source
++                // only (drives the source picker badge; never enters the tiers).
+                 if !reportedAMLLPositive && !reportedAMLLNegative {
+-                    if LyricsMatching.best(list(amState) + list(amGeneralState), for: track) != nil {
++                    if LyricsMatching.best(list(amGeneralState), for: track) != nil {
+                         reportedAMLLPositive = true
+                         await onChecked?(.amll, true)
+-                    } else if settled(amState) && settled(amGeneralState) {
++                    } else if settled(amGeneralState) {
+                         reportedAMLLNegative = true
+                         await onChecked?(.amll, false)
+                     }
+@@ -360,40 +342,33 @@ enum AlternativeLyricsAPI {
+                 let neSettled = settled(neState) || neteaseSource == nil || now >= 5.5
+                 if neSettled && neResolvedAt == nil { neResolvedAt = now }
+ 
+-                // 1. NetEase real translation -> immediate winner.
+-                if let win = bestTranslated(list(neState)) {
+-                    finalSelection = win
+-                } else if neSettled {
+-                    // 2. AM (`am-lyrics`) real translation -> immediate winner.
+-                    if let win = bestTranslated(list(amState)) {
++                if neSettled {
++                    // 1. NetEase real translation -> immediate winner.
++                    if let win = bestTranslated(list(neState)) {
++                        finalSelection = win
++                    } else if let win = bestTranslated(list(qqState)) {
++                        // 2. QQ real translation -> immediate winner (no AM wait).
+                         finalSelection = win
+                     } else {
+-                        // Give AM a 5.5 s priority window after NetEase settles
+-                        // before letting a faster QQ translation overtake it.
+-                        let amWindowExpired = (neResolvedAt.map { now - $0 >= 5.5 } ?? false) || now >= 9.5
+-                        let amReadyToSkip = settled(amState) || amWindowExpired
+-                        if amReadyToSkip, let win = bestTranslated(list(qqState)) {
+-                            // 3. QQ real translation.
+-                            finalSelection = win
+-                        } else {
+-                            // 4. Original-lyric decision once all three are decided.
+-                            let allThreeDecided = amReadyToSkip && (settled(qqState) || now >= 8.5)
+-                            if allThreeDecided || now >= 10.5 {
+-                                let others = otherResults.filter { c in
+-                                    let p = c.source.provider
+-                                    return p != .netease && p != .qq
+-                                }
+-                                if let win = bestOriginal(am: list(amState), qq: list(qqState), ne: list(neState), others: others) {
+-                                    finalSelection = win
+-                                }
++                        // QQ is still pending or empty: give a pending QQ a short
++                        // grace window after NetEase settles, then use originals.
++                        let qqReadyToSkip = settled(qqState) || now >= 8.0
++                            || (neResolvedAt.map { now - $0 >= 3.5 } ?? false)
++                        if qqReadyToSkip {
++                            let others = otherResults.filter { c in
++                                let p = c.source.provider
++                                return p != .netease && p != .qq
++                            }
++                            if let win = bestOriginal(qq: list(qqState), ne: list(neState), others: others) {
++                                finalSelection = win
+                             }
+                         }
+                     }
+                 }
+ 
+-                // 13.0 s hard fallback: never fail if any candidate already arrived.
+-                if finalSelection == nil, now >= 13.0 {
+-                    let pool = list(amState) + list(qqState) + list(neState) + otherResults
++                // 12.0 s hard fallback: never fail if any candidate already arrived.
++                if finalSelection == nil, now >= 12.0 {
++                    let pool = list(qqState) + list(neState) + otherResults
+                     finalSelection = LyricsMatching.best(pool, for: track)
+                 }
+ 
+diff --git a/Sources/Coda/Core/Storage/OfflineMetadataStore.swift b/Sources/Coda/Core/Storage/OfflineMetadataStore.swift
+index 4af1f1f..6dcba47 100644
+--- a/Sources/Coda/Core/Storage/OfflineMetadataStore.swift
++++ b/Sources/Coda/Core/Storage/OfflineMetadataStore.swift
+@@ -20,8 +20,11 @@ struct OfflineLyrics: Codable, Sendable {
+     var version: Int? = nil
+     var savedAt: Date
+ 
+-    /// Current schema version for newly stored lyrics.
+-    static let currentVersion = 4
++    /// Current schema version for newly stored lyrics. Bumped for the V2.1
++    /// NetEase -> QQ translation-only ladder (and to invalidate Build <=5
++    /// stored AM-original / stale tier lyrics): older entries still render
++    /// offline, and refresh from the current ladder on next online play.
++    static let currentVersion = 5
+     /// Found lyrics are asked again after a month; "none found" after a day.
+     static let lifetime: TimeInterval = 30 * 24 * 3600
+     static let missLifetime: TimeInterval = 24 * 3600
+diff --git a/Sources/Coda/Features/Detail/PlaylistDetailView.swift b/Sources/Coda/Features/Detail/PlaylistDetailView.swift
+index 3faa762..dfd3fe6 100644
+--- a/Sources/Coda/Features/Detail/PlaylistDetailView.swift
++++ b/Sources/Coda/Features/Detail/PlaylistDetailView.swift
+@@ -71,6 +71,7 @@ struct PlaylistDetailView: View {
+     #if os(iOS)
+     @State private var showSearch = false
+     #endif
++    @State private var locatorScrollRequest: SongCollectionScrollRequest?
+ 
+     init(playlistID: Int, isLikedList: Bool = false, recommendationContext: RecommendationContext? = nil, onDeleted: (() -> Void)? = nil) {
+         self.playlistID = playlistID
+@@ -138,31 +139,26 @@ struct PlaylistDetailView: View {
+     }
+ 
+     var body: some View {
+-        ScrollViewReader { proxy in
+-            onlineContent
+-                .panelRefresh(key: "playlist:\(playlistID):\(account.libraryRevision):\(downloads.network.isKnown):\(downloads.network.connected)") {
+-                    await loadPlaylist(force: $0)
+-                }
+-                #if os(iOS)
+-                .simultaneousGesture(
+-                    DragGesture(minimumDistance: 12)
+-                        .onChanged { _ in locatorState.noteManualDrag() }
++        onlineContent
++            .panelRefresh(key: "playlist:\(playlistID):\(account.libraryRevision):\(downloads.network.isKnown):\(downloads.network.connected)") {
++                await loadPlaylist(force: $0)
++            }
++            #if os(iOS)
++            .simultaneousGesture(
++                DragGesture(minimumDistance: 12)
++                    .onChanged { _ in locatorState.noteManualDrag() }
++            )
++            .overlay(alignment: .bottomTrailing) {
++                PlaylistCurrentTrackLocator(
++                    model: model,
++                    memberIDs: Set(model.detail?.trackIds.map(\.id) ?? model.tracks.map(\.id)),
++                    scrollRequest: $locatorScrollRequest,
++                    locator: locatorState
+                 )
+-                .overlay(alignment: .bottomTrailing) {
+-                    PlaylistCurrentTrackLocator(
+-                        proxy: proxy,
+-                        tracks: model.loadedScope == account.offlineScope ? model.filteredTracks : [],
+-                        memberIDs: Set(model.detail?.trackIds.map(\.id) ?? model.tracks.map(\.id)),
+-                        isLoadingMore: model.isLoadingMore,
+-                        isLoading: model.isLoading,
+-                        filter: $model.filter,
+-                        locator: locatorState
+-                    )
+-                    .padding(.trailing, 18)
+-                    .padding(.bottom, 112)
+-                }
+-                #endif
+-        }
++                .padding(.trailing, 18)
++                .padding(.bottom, 112)
++            }
++            #endif
+         .phoneCoverFlow(title: displayedDetail?.name ?? "", tracks: model.loadedScope == account.offlineScope ? playable : [],
+                         isLoading: model.isLoading, cover: displayedDetail?.coverURL, source: displayedDetail?.playSource ?? .playlist(playlistID),
+                         context: displayedDetail.map { .playlist(id: playlistID, name: $0.name) })
+@@ -222,7 +218,7 @@ struct PlaylistDetailView: View {
+             if let detail = displayedDetail {
+                 let filteredTracks = model.loadedScope == account.offlineScope ? model.filteredTracks : []
+                 let hasSearchQuery = !model.filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+-                SongCollectionSplitPage {
++                SongCollectionSplitPage(scrollToRow: locatorScrollRequest) {
+                     collectionHeader(detail)
+                 } content: {
+                     #if os(iOS)
+@@ -278,17 +274,6 @@ struct PlaylistDetailView: View {
+                             visibilityProbeTrackID: locatorState.playingTrackID,
+                             onVisibilityProbeChange: { visible in locatorState.updateCurrentVisibility(visible) }
+                         )
+-                        .background(
+-                            ScrollViewReader { innerProxy in
+-                                Color.clear.frame(width: 0, height: 0)
+-                                    .onReceive(NotificationCenter.default.publisher(for: .playlistLocatorScrollToRow)) { note in
+-                                        guard let rowID = note.object as? String else { return }
+-                                        withAnimation(.easeInOut(duration: 0.3)) {
+-                                            innerProxy.scrollTo(rowID, anchor: .center)
+-                                        }
+-                                    }
+-                            }
+-                        )
+                     }
+ 
+                     playlistStatus(detail)
+@@ -526,6 +511,12 @@ private final class PlaylistLocatorState: ObservableObject {
+         }
+     }
+ 
++    private var nonceCounter = 0
++    func nextNonce() -> Int {
++        nonceCounter += 1
++        return nonceCounter
++    }
++
+     func resumeAutoFollow() {
+         resumeTask?.cancel()
+         lastManualDragAt = .distantPast
+@@ -535,28 +526,31 @@ private final class PlaylistLocatorState: ObservableObject {
+ 
+ /// NetEase-style "jump to current song" pill in the bottom-right corner plus
+ /// polite auto-follow on track changes (manual list scrolling pauses following).
++@MainActor
+ private struct PlaylistCurrentTrackLocator: View {
+-    let proxy: ScrollViewProxy
+-    let tracks: [Track]
++    @ObservedObject var model: PlaylistContent
+     let memberIDs: Set<Int>
+-    let isLoadingMore: Bool
+-    let isLoading: Bool
+-    @Binding var filter: String
++    @Binding var scrollRequest: SongCollectionScrollRequest?
+     @ObservedObject var locator: PlaylistLocatorState
+ 
+     @ObservedObject private var player = PlayerService.shared
++    @EnvironmentObject private var account: AccountStore
+     @Environment(\.colorScheme) private var colorScheme
+ 
+     private var currentTrackID: Int? { player.currentTrack?.id }
+ 
+-    private func findCurrent(in list: [Track]) -> Track? {
++    private func liveTracks() -> [Track] {
++        model.loadedScope == account.offlineScope ? model.filteredTracks : []
++    }
++
++    private func findCurrent() -> Track? {
+         guard let current = player.currentTrack else { return nil }
+-        return list.first { $0.id == current.id }
++        return liveTracks().first { $0.id == current.id }
+     }
+ 
+     private var isMemberOfPlaylist: Bool {
+         guard let id = currentTrackID else { return false }
+-        return memberIDs.contains(id) || tracks.contains { $0.id == id }
++        return memberIDs.contains(id) || liveTracks().contains { $0.id == id }
+     }
+ 
+     /// Shown only when the current song belongs to this list and its row has
+@@ -627,32 +621,30 @@ private struct PlaylistCurrentTrackLocator: View {
+                 guard locator.canAutoFollow else { return }
+             }
+             // 1. Reveal the song if a local search filter hides it.
+-            if findCurrent(in: tracks) == nil, !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+-                filter = ""
+-                try? await Task.sleep(nanoseconds: 180_000_000)
++            if findCurrent() == nil, !model.filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++                model.filter = ""
++                try? await Task.sleep(nanoseconds: 200_000_000)
+             }
+-            // 2. Wait for remaining paginated batches if the song is a member
+-            //    but has not been loaded into `tracks` yet.
++            // 2. Read from the live model (not a captured value-type snapshot)
++            //    while remaining paginated batches finish loading.
+             var waited: TimeInterval = 0
+-            while findCurrent(in: tracks) == nil, waited < 20 {
+-                if !isLoadingMore && !isLoading && waited >= 1.0 { break }
++            while findCurrent() == nil, waited < 12 {
++                if !model.isLoading && !model.isLoadingMore && waited >= 0.6 { break }
+                 try? await Task.sleep(nanoseconds: 200_000_000)
+                 waited += 0.2
+                 if !userInitiated, locator.lastManualDragAt > dragStampAtStart { return }
+             }
+-            guard let target = findCurrent(in: tracks) else { return }
++            guard let target = findCurrent() else { return }
+ 
+-            // 3. Converge on the row inside SongCollectionSplitPage's own
+-            //    ScenePreservingScrollView via its inner ScrollViewReader. Lazy
+-            //    stacks estimate off-screen heights, so a few spaced passes
+-            //    land precisely.
++            // 3. Scroll inside SongCollectionSplitPage's inner ScrollViewReader,
++            //    which directly wraps ScenePreservingScrollView and contains
++            //    the rows' `.id(String(track.id))` anchors.
+             NotificationCenter.default.post(name: .sceneProgrammaticJump, object: nil)
+-            let passes = userInitiated ? 4 : 3
++            let passes = userInitiated ? 3 : 2
+             for step in 0..<passes {
+-                NotificationCenter.default.post(name: .playlistLocatorScrollToRow, object: String(target.id))
++                scrollRequest = SongCollectionScrollRequest(rowID: String(target.id), nonce: locator.nextNonce())
+                 if step < passes - 1 {
+-                    try? await Task.sleep(nanoseconds: 210_000_000)
+-                    // Yield immediately if the user grabs and scrolls the list mid-jump.
++                    try? await Task.sleep(nanoseconds: 230_000_000)
+                     if locator.lastManualDragAt > dragStampAtStart { break }
+                 }
+             }
+@@ -661,10 +653,3 @@ private struct PlaylistCurrentTrackLocator: View {
+     }
+ }
+ #endif
+-
+-
+-extension Notification.Name {
+-    /// Posted by the playlist locator to perform a `scrollTo` inside the inner
+-    /// `ScrollViewReader` that actually wraps the track rows' ScrollView.
+-    static let playlistLocatorScrollToRow = Notification.Name("CodaPlaylistLocatorScrollToRow")
+-}
+diff --git a/Sources/Coda/Features/Detail/SongCollectionSplitPage.swift b/Sources/Coda/Features/Detail/SongCollectionSplitPage.swift
+index 383cb8a..8fdbe24 100644
+--- a/Sources/Coda/Features/Detail/SongCollectionSplitPage.swift
++++ b/Sources/Coda/Features/Detail/SongCollectionSplitPage.swift
+@@ -18,6 +18,14 @@ extension EnvironmentValues {
+     }
+ }
+ 
++/// One programmatic jump to a row inside `SongCollectionSplitPage`'s own
++/// `ScenePreservingScrollView`. Changing `nonce` re-triggers `.onChange` even
++/// when jumping to the same row repeatedly.
++struct SongCollectionScrollRequest: Equatable {
++    let rowID: String
++    let nonce: Int
++}
++
+ /// Shared two-column default layout for playlist, album, and library song pages.
+ ///
+ /// - On wide windows (Mac & iPad, `!phoneLayout.isEnabled`): fixed left info
+@@ -28,16 +36,19 @@ extension EnvironmentValues {
+ ///   single vertical scroll layout with the hero above the tracks.
+ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
+     var phoneLayout = PhonePageLayout()
++    var scrollToRow: SongCollectionScrollRequest? = nil
+     private let callerFile: StaticString
+     private let callerLine: UInt
+     @ViewBuilder var sidebar: () -> Sidebar
+     @ViewBuilder var content: () -> Content
+ 
+     init(file: StaticString = #fileID, line: UInt = #line,
++         scrollToRow: SongCollectionScrollRequest? = nil,
+          @ViewBuilder sidebar: @escaping () -> Sidebar,
+          @ViewBuilder content: @escaping () -> Content) {
+         self.callerFile = file
+         self.callerLine = line
++        self.scrollToRow = scrollToRow
+         self.sidebar = sidebar
+         self.content = content
+     }
+@@ -55,16 +66,28 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
+ 
+     var body: some View {
+         if phoneLayout.isEnabled {
+-            ScenePreservingScrollView(file: callerFile, line: callerLine) {
+-                VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+-                    sidebar()
+-                    content()
+-                    PlayerClearanceSpacer()
++            ScrollViewReader { proxy in
++                ScenePreservingScrollView(file: callerFile, line: callerLine) {
++                    VStack(alignment: .leading, spacing: Theme.Spacing.section) {
++                        sidebar()
++                        content()
++                        PlayerClearanceSpacer()
++                    }
++                }
++                #if os(iOS)
++                .scrollDismissesKeyboard(.interactively)
++                #endif
++                .onChange(of: scrollToRow) { request in
++                    guard let request else { return }
++                    // Same proven structure as CollectionsView: reader directly
++                    // wraps ScenePreservingScrollView, jump on next main turn.
++                    DispatchQueue.main.async {
++                        withAnimation(.easeInOut(duration: 0.3)) {
++                            proxy.scrollTo(request.rowID, anchor: .center)
++                        }
++                    }
+                 }
+             }
+-            #if os(iOS)
+-            .scrollDismissesKeyboard(.interactively)
+-            #endif
+         } else {
+             GeometryReader { geometry in
+                 let leftWidth = Self.sidebarWidth(for: geometry.size.width)
+@@ -85,18 +108,28 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
+                         .frame(width: leftWidth, height: sidebarHeight, alignment: .top)
+                         .padding(.bottom, bottomClearance)
+ 
+-                    ScenePreservingScrollView(file: callerFile, line: callerLine) {
+-                        VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+-                            content()
+-                            PlayerClearanceSpacer()
++                    ScrollViewReader { proxy in
++                        ScenePreservingScrollView(file: callerFile, line: callerLine) {
++                            VStack(alignment: .leading, spacing: Theme.Spacing.section) {
++                                content()
++                                PlayerClearanceSpacer()
++                            }
++                            .frame(maxWidth: .infinity, alignment: .leading)
++                        }
++                        #if os(iOS)
++                        .scrollDismissesKeyboard(.interactively)
++                        #endif
++                        .environment(\.musicLibraryContentWidth, rightWidth)
++                        .frame(width: rightWidth, height: geometry.size.height, alignment: .top)
++                        .onChange(of: scrollToRow) { request in
++                            guard let request else { return }
++                            DispatchQueue.main.async {
++                                withAnimation(.easeInOut(duration: 0.3)) {
++                                    proxy.scrollTo(request.rowID, anchor: .center)
++                                }
++                            }
+                         }
+-                        .frame(maxWidth: .infinity, alignment: .leading)
+                     }
+-                    #if os(iOS)
+-                    .scrollDismissesKeyboard(.interactively)
+-                    #endif
+-                    .environment(\.musicLibraryContentWidth, rightWidth)
+-                    .frame(width: rightWidth, height: geometry.size.height, alignment: .top)
+                 }
+                 .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+             }

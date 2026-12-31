@@ -69,14 +69,17 @@ jobs:
           curl -fsSL --retry 5 "$BASE_URL/fix-round-2.patch" -o "$FIX2_PATCH"
           FIX3_PATCH="$RUNNER_TEMP/fix-round-3.patch"
           curl -fsSL --retry 5 "$BASE_URL/fix-round-3.patch" -o "$FIX3_PATCH"
+          FIX4_PATCH="$GITHUB_WORKSPACE/patches/fix-round-4.patch"
+          test -f "$FIX4_PATCH"
           INC_SHA="b8c421c442e43c47d325713c2898ee4fdea224162367241cf93ab6b49272ee6f"
           FIX_SHA="fee5cd4116353128bc4bca8400fef5e6819ab2bbc1cf609feadd807cd6b18229"
           FIX2_SHA="f956208220ea21ec8c0bf5a74b344b95679f12ae994f6a2755910b2160888eaa"
           FIX3_SHA="da58f162c1c84bb5a24fd8b1be3f23d24877758861ed1df46d5b170fa3677a9d"
+          FIX4_SHA="5d255c62d76c571f5dcb301cb7534ed0fe36510737d1d44048873e72640ab59a"
           if command -v sha256sum >/dev/null 2>&1; then
-            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" | sha256sum -c -
+            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" | sha256sum -c -
           else
-            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" | shasum -a 256 -c -
+            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" | shasum -a 256 -c -
           fi
           git apply --check --whitespace=nowarn "$INC_PATCH"
           git apply --whitespace=nowarn "$INC_PATCH"
@@ -86,8 +89,10 @@ jobs:
           git apply --whitespace=nowarn "$FIX2_PATCH"
           git apply --check --whitespace=nowarn "$FIX3_PATCH"
           git apply --whitespace=nowarn "$FIX3_PATCH"
-          echo "Applied V2.1 incremental + fix-round-1 + fix-round-2 + fix-round-3 cleanly (SHA256 verified)."
-          cat "$V2_PATCH" "$INC_PATCH" "$FIX_PATCH" "$FIX2_PATCH" "$FIX3_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.7-v2.1-full.patch"
+          git apply --check --whitespace=nowarn "$FIX4_PATCH"
+          git apply --whitespace=nowarn "$FIX4_PATCH"
+          echo "Applied V2.1 incremental + fix-round-1..4 cleanly (SHA256 verified)."
+          cat "$V2_PATCH" "$INC_PATCH" "$FIX_PATCH" "$FIX2_PATCH" "$FIX3_PATCH" "$FIX4_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.7-v2.1-full.patch"
           echo "SOURCE_DIR=$RUNNER_TEMP/work/src" >> "$GITHUB_ENV"
 
       - name: Build unsigned iOS app (Release)
@@ -134,10 +139,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          RELEASE_NOTES="V2.1 在 V2 整页动态背景之上叠加：① 歌词纯梯队整首选源不跨源拼接翻译：网易真翻译→QQ 真翻译→原词，50% 真翻译门槛过滤假翻译（Build 6 起自动模式不再请求 AM，歌词源菜单手动选源保留；歌词磁盘缓存版本升 v5，旧无翻译缓存上线自动重查覆盖，离线照常用）；② 歌单/我喜欢的音乐右下角「回到当前播放」胶囊修复点击跳转（在内部 ScrollViewReader 作用域内 scrollTo，保留胶囊样式与当前行可见自动隐藏，切歌自动跟随且手动滑屏短暂挂起不抢屏）；③ 手机主歌词 27-30pt、句内行距与 16pt medium 翻译、均衡断行且静态与逐字点亮层完全对齐；④ 背景律动三档开关（柔和=原版、适中默认、明显，歌词页只动色彩与光斑形态不闪亮度）。独立 pre-release 不影响旧版发布。上游基线 1e8deb6 (0.1.7)。"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
               --title "Coda iOS V2.1 歌词与律动增强版" \
-              --notes "V2.1 在 V2 整页动态背景之上叠加：① 歌词纯梯队整首选源不跨源拼接翻译：网易真翻译→Apple Music（AMLL am-lyrics 专区文件）真翻译→QQ 真翻译，50% 真翻译门槛过滤假翻译；② AM 索引三源并发赛跑修复 jsDelivr 超时拖死，TTML subtitle 优先、行序配对兜底、去同文假翻译；③ 手机主歌词 27-30pt、句内行距与 16pt medium 翻译、均衡断行且静态与逐字点亮层完全对齐；④ 歌单/我喜欢的音乐右下角定位小圆钮 + 切歌自动跟随（手动滑屏短暂挂起不抢屏）；⑤ 背景律动三档开关（柔和=原版、适中默认、明显，歌词页只动色彩与光斑形态不闪亮度）。独立 pre-release 不影响旧版发布。上游基线 1e8deb6 (0.1.7)。"
+              --notes "$RELEASE_NOTES"
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes "$RELEASE_NOTES" || true
           gh release upload "$RELEASE_TAG" "$IPA_PATH" "$RUNNER_TEMP/xcodebuild.log" "$RUNNER_TEMP/Coda-iOS-0.1.7-v2.1-full.patch" --repo "$GITHUB_REPOSITORY" --clobber
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets,url
 
