@@ -1,0 +1,1 @@
+Build 12 CI trigger: iPhone album page static poster background (concentric zoomed cover blur) + 50% centered cover, fix-round-10 (sha256 455bd0ee21db4ff5384a26ddd5c9096fd99068b5976115c764fb9fa54036bf8d), recipe commit b23e6903074369f9bdd1f9957f11aa8d06681e19.
