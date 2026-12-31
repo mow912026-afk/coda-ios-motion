@@ -195,6 +195,10 @@ index 189a4de..8d0c8c3 100644
                  } else {
 -                    // Square frame on square artwork: nothing is cropped.
 -                    CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false)
+-                        .frame(width: width, height: width)
+-                        .scaleEffect(scale, anchor: .top)
+-                        .clipped()
+-                }
 +                    ZStack {
 +                        // Square frame on square artwork: static cover is always
 +                        // underneath, so there is no blank or black flash while a
@@ -265,7 +269,6 @@ index 189a4de..8d0c8c3 100644
                  }
                  .disabled(!canPlay)
  
-
 diff --git a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
 index b35a277..b9bfe7d 100644
 --- a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
@@ -543,7 +546,6 @@ index b35a277..b9bfe7d 100644
  }
  
  #if os(iOS)
-
 diff --git a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift b/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
 index 6cd23d8..de8ee5b 100644
 --- a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
