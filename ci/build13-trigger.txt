@@ -1,0 +1,4 @@
+Build 13 trigger
+recipe commit: 1cdef928e7cfecfdc4885ccac25a058af322328d
+patch: patches/fix-round-11.patch (sha256 6ffb084af0271fc701793efa0991ad22dc272dc7e02142fc85415dcff65f2993)
+scope: AlbumPosterBackgroundEngine.render only (de-band grey wire-frame horizontal bar, preserve Build 12 static layout and red/green saturation)
