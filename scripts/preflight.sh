@@ -7,7 +7,8 @@
 #   bash scripts/preflight.sh --scan-only 某补丁.patch    # 只做快速静态红线扫描（秒出，不下载源码、不试打）
 #
 # 可选参数：
-#   --repo-root PATH          指定 coda-ios-motion 配方仓库根目录（默认取本脚本上级目录）
+#   --repo-root PATH          指定 coda-ios-motion 配方仓库根目录（默认先用本脚本上级目录；若不在仓库内且未显式指定，则自动拉取远端配方快照到临时目录）
+#   --recipe-ref REF          自动拉取远端配方快照时使用的分支、tag 或 commit（默认 ios-v1-build）
 #   --upstream-tarball PATH   指定已下载的上游源码 tar.gz（默认从 codeload 下载，用完即删）
 #   --allow-protected         显式放行受保护内容检查（必须已获用户明确同意才可用）
 #   --keep-work               保留临时重建目录用于排查（默认自动清理）
@@ -28,6 +29,8 @@ import tempfile
 
 DEFAULT_ROOT = os.environ.get("CODA_PREFLIGHT_DEFAULT_ROOT", os.getcwd())
 UPSTREAM_REPO = os.environ.get("CODA_UPSTREAM_REPO", "Wow-CaiCai/Coda")
+RECIPE_REPO = os.environ.get("CODA_RECIPE_REPO", "mow912026-afk/coda-ios-motion")
+RECIPE_BRANCH = os.environ.get("CODA_RECIPE_BRANCH", "ios-v1-build")
 
 # iOS 16 目标下的硬拦截符号（只检查补丁新增 + 行；只列确认会导致类型检查失败的符号）
 HARD_SYMBOL_RULES = [
@@ -322,6 +325,8 @@ def content_digest(root_dir):
 def main():
     args = sys.argv[1:]
     repo_root = DEFAULT_ROOT
+    repo_root_explicit = False
+    recipe_ref = RECIPE_BRANCH
     upstream_tarball = os.environ.get("CODA_UPSTREAM_TARBALL", "")
     allow_protected = False
     keep_work = False
@@ -334,6 +339,10 @@ def main():
         if a == "--repo-root":
             i += 1
             repo_root = os.path.abspath(args[i])
+            repo_root_explicit = True
+        elif a == "--recipe-ref":
+            i += 1
+            recipe_ref = args[i]
         elif a == "--upstream-tarball":
             i += 1
             upstream_tarball = os.path.abspath(args[i])
@@ -367,23 +376,39 @@ def main():
         print("[INFO] --scan-only 未试打补丁；完整校验（git apply 试打 + 歌单本体哈希/.styleA/播放页满版终态检查）请去掉 --scan-only 运行")
         return 0 if not errors else 1
 
-    yml_path = os.path.join(repo_root, ".github", "workflows", "build-ios-v2.yml")
-    if not os.path.isfile(yml_path):
-        print(f"[FAIL] 找不到 CI workflow: {yml_path}（请确认在 coda-ios-motion 仓库内运行，或用 --repo-root 指定）")
-        return 1
-    with open(yml_path, "r", encoding="utf-8") as f:
-        yml_text = f.read()
-
-    try:
-        upstream_sha, base_url, v2_rel, recipe = parse_workflow_recipe(yml_text)
-    except RuntimeError as e:
-        print(f"[FAIL] 解析 CI workflow 配方失败: {e}")
-        return 1
-
-    print(f"CI 配方：上游 {UPSTREAM_REPO}@{upstream_sha[:12]}，V2 基础补丁 + 带 sha256 校验补丁 {len(recipe)} 个")
     work = tempfile.mkdtemp(prefix="coda-preflight-")
     ok = False
     try:
+        yml_path = os.path.join(repo_root, ".github", "workflows", "build-ios-v2.yml")
+        if not os.path.isfile(yml_path):
+            if repo_root_explicit:
+                raise RuntimeError(f"--repo-root 指定目录找不到 CI workflow: {yml_path}")
+            print(f"[..] 当前未在配方仓库目录内，自动拉取远端配方快照：{RECIPE_REPO}（ref={recipe_ref}）...")
+            if re.fullmatch(r"[0-9a-fA-F]{40}", recipe_ref):
+                recipe_commit = recipe_ref.lower()
+            else:
+                ls = run(["git", "ls-remote", f"https://github.com/{RECIPE_REPO}.git", recipe_ref], capture=True).stdout.splitlines()
+                exact = [ln for ln in ls if ln.endswith(f"refs/heads/{recipe_ref}") or ln.endswith(f"refs/tags/{recipe_ref}")]
+                chosen = exact or ls
+                if not chosen:
+                    raise RuntimeError(f"远端找不到配方分支/引用: {recipe_ref}")
+                recipe_commit = chosen[0].split()[0]
+            rtb = os.path.join(work, "recipe.tar.gz")
+            fetch(f"https://codeload.github.com/{RECIPE_REPO}/tar.gz/{recipe_commit}", rtb)
+            rdir = os.path.join(work, "recipe")
+            os.makedirs(rdir, exist_ok=True)
+            run(["tar", "-xzf", rtb, "-C", rdir, "--strip-components=1"], capture=True)
+            repo_root = rdir
+            yml_path = os.path.join(repo_root, ".github", "workflows", "build-ios-v2.yml")
+            if not os.path.isfile(yml_path):
+                raise RuntimeError(f"远端配方快照中缺少 CI workflow: {yml_path}")
+            print(f"[OK] 远端配方快照就绪（commit {recipe_commit}）")
+
+        with open(yml_path, "r", encoding="utf-8") as f:
+            yml_text = f.read()
+        upstream_sha, base_url, v2_rel, recipe = parse_workflow_recipe(yml_text)
+
+        print(f"CI 配方：上游 {UPSTREAM_REPO}@{upstream_sha[:12]}，V2 基础补丁 + 带 sha256 校验补丁 {len(recipe)} 个")
         tb = upstream_tarball
         if not tb:
             tb = os.path.join(work, "upstream.tar.gz")

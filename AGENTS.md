@@ -25,7 +25,7 @@
 
 1. **改代码并生成增量 diff**：基于精确基线树修改，产出 `patches/fix-round-9.patch`（用 `git diff` 生成标准 unified diff，路径带 `a/`、`b/` 前缀）。
 2. **本地预检（不过不准推）**：
-   - `bash scripts/preflight.sh patches/fix-round-9.patch`（Mac 与 Linux 通用）。
+   - `bash scripts/preflight.sh patches/fix-round-9.patch`（Mac 与 Linux 通用；不在仓库目录内时也可直接运行 `~/Doubao/Coda定制/工具/preflight.sh <补丁路径>`——未显式传 `--repo-root` 且当前目录无 workflow 时，会自动拉取远端 `ios-v1-build` HEAD 对应 commit 的配方快照到临时目录，用完自动清理）。
    - 脚本自动读 workflow 配方校验全部旧补丁 sha256、重建基线、按顺序试打新补丁，并检查：iOS 16 禁用符号、`PlaylistDetailHero.swift` 本体哈希不变、`.styleA` 原行不删、播放页 `squareCoverMode` 不开 `true`；Mac 上额外跑 `swiftc -frontend -parse`。
    - 注意：`swiftc -frontend -parse` **只查语法不查 SDK 类型可用性**（Build 10 曾因它假通过浪费 8 分钟 CI）；iOS 16 类型兼容最终靠 CI 类型检查与禁用符号规则双重把关。
    - 全部 `PREFLIGHT PASS` 才继续；需要临时目录调试才加 `--keep-work`，用完手动删（默认自动清理）。
@@ -72,7 +72,7 @@
   - 装后有效 Coda 记录应**只有 1 条**，且 `one_off=0`、`last_error` 为空、`failures_count=0`，`stored_files` 的大小/哈希与本次留档 IPA 匹配（Sideloadly 会自动软删/替换旧记录）。
 - **装后验收统一跑 `~/Doubao/Coda定制/验收.sh`**：
   - 它会查续签库只读记录、缓存 IPA 与留档一致性、`devicectl` 手机端仅 1 个 Coda 且版本号正确、Mac `/Applications/Coda.app` 未动、Sideloadly GUI 与 daemon 在跑，并复验留档 `SHA256SUMS.txt`。
-  - 若手机 `State=unavailable`（未插 USB 且未走 Wi-Fi 连接），手机列表一项标为 **未验**，**严禁为了补这条检查去重装 App**；等手机在线后再跑一次 `验收.sh` 补上即可。退出码约定见脚本头部说明。
+  - `devicectl` 手机状态实测有 `available (paired)`、`connected`（已连上、隧道建立中）和 `unavailable`。前两种都应直接发 `device info apps` 查询（自动重试，CoreDevice 会自动拉起隧道）；只有重试后仍未拿到真实列表才标 **未验**，拿到真实列表后版本/数量/Bundle ID 不符才判 **失败**。`验收.sh` 退出码：`0`=全过、`1`=有硬失败、`2`=无硬失败但有未验项（退出码 2 不算全过）。手机未连接时**严禁为了补这条检查去重装 App**，等手机在线后重跑补上即可。
 - **自动续签前提与既有隐患**：需 Mac 不睡眠 + Sideloadly GUI 与 daemon 都在跑 + 手机同 Wi-Fi 或 USB + Apple ID 会话有效。既有隐患：`option-no-daemon-autorun=1`（Mac 重启后 daemon 自动拉起未实测）。Build 10（`id=16`，`last_updated=2026-12-31 16:51:34`）粗算约 **2027-01-07 16:51 到期、2027-01-04 16:51 开续签窗口**（以 daemon 实际刷新为准）。
 
 ## 5. 多模型（含千问）协作与记忆约定
