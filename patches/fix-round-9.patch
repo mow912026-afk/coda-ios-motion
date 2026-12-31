@@ -1,0 +1,42 @@
+diff --git a/Sources/Coda/Features/Detail/AlbumDetailView.swift b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+index a77cead..59e183a 100644
+--- a/Sources/Coda/Features/Detail/AlbumDetailView.swift
++++ b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+@@ -17,6 +17,7 @@ struct AlbumDetailView: View {
+     @State private var filter = ""
+     @State private var searchFocused = false
+     @State private var isSubscribing = false
++    @State private var phoneBaseStyle: AlbumImmersiveBaseStyle?
+     @ObservedObject private var downloads = DownloadManager.shared
+ 
+     private let player = PlayerService.shared
+@@ -140,11 +141,18 @@ struct AlbumDetailView: View {
+             }
+         }
+         .loadingCrossfade(album == nil && isLoading)
+-        .musicLibraryArtworkBackground(album?.picUrl, style: immersiveBackgroundStyle)
++        .musicLibraryArtworkBackground(album?.picUrl, style: immersiveBackgroundStyle,
++                                       flatBaseOverride: phoneBaseStyle?.color,
++                                       flatBaseMotionVisible: phoneBaseStyle?.motionVisible ?? false)
+         .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
+         #if os(iOS)
++        .onPreferenceChange(AlbumImmersiveBaseColorKey.self) { newValue in
++            // Atomic assignment of colour + motionVisible flag; DetailArtworkBackground
++            // animates on motionVisible changes only (snaps on video->video handoff).
++            phoneBaseStyle = newValue
++        }
+         .navigationBarTitleDisplayMode(.inline)
+-        // Phone immersive albums put the 1:1 cover at physical y = 0 under the
++        // Phone immersive albums put the 3:4 stage at physical y = 0 under the
+         // floating glass navigation bar; once the page title scrolls away, the
+         // bar background returns behind the inline title. iPad keeps legacy layout.
+         .ignoresSafeArea(edges: phoneLayout.isEnabled ? Edge.Set.top : Edge.Set())
+@@ -256,6 +264,7 @@ struct AlbumDetailView: View {
+                 artworkURL: album.picUrl, title: album.name,
+                 subtitle: album.artist?.name ?? String(localized: "专辑"),
+                 avatarURL: album.artist?.picUrl, metadataText: metadata,
++                artistID: album.artist?.id,
+                 motionTrack: albumMotionTrack
+             ) { albumImmersiveActions(album) }
+             .padding(.bottom, -Theme.Spacing.section)
+ diff --git a/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift b/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
