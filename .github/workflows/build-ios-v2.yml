@@ -52,7 +52,7 @@ jobs:
           git apply --whitespace=nowarn "$V2_PATCH"
           echo "Applied V2 base patch cleanly."
 
-          BASE_URL="https://raw.githubusercontent.com/mow912026-afk/coda-ios-motion/3c8d30e5f762ea094d1b99b86dda17ad27ecb6e3/patches-v2.1"
+          BASE_URL="https://raw.githubusercontent.com/mow912026-afk/coda-ios-motion/9ca0eb3255577ccd85a148a7a433270207996ee1/patches-v2.1"
           curl -fsSL --retry 5 "$BASE_URL/manifest.txt" -o "$RUNNER_TEMP/inc-parts/manifest.txt"
           INC_PATCH="$RUNNER_TEMP/v2.1-incremental.patch"
           : > "$INC_PATCH"
@@ -67,13 +67,16 @@ jobs:
           curl -fsSL --retry 5 "$BASE_URL/fix-round-1.patch" -o "$FIX_PATCH"
           FIX2_PATCH="$RUNNER_TEMP/fix-round-2.patch"
           curl -fsSL --retry 5 "$BASE_URL/fix-round-2.patch" -o "$FIX2_PATCH"
+          FIX3_PATCH="$RUNNER_TEMP/fix-round-3.patch"
+          curl -fsSL --retry 5 "$BASE_URL/fix-round-3.patch" -o "$FIX3_PATCH"
           INC_SHA="b8c421c442e43c47d325713c2898ee4fdea224162367241cf93ab6b49272ee6f"
           FIX_SHA="fee5cd4116353128bc4bca8400fef5e6819ab2bbc1cf609feadd807cd6b18229"
           FIX2_SHA="f956208220ea21ec8c0bf5a74b344b95679f12ae994f6a2755910b2160888eaa"
+          FIX3_SHA="da58f162c1c84bb5a24fd8b1be3f23d24877758861ed1df46d5b170fa3677a9d"
           if command -v sha256sum >/dev/null 2>&1; then
-            printf '%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" | sha256sum -c -
+            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" | sha256sum -c -
           else
-            printf '%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" | shasum -a 256 -c -
+            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" | shasum -a 256 -c -
           fi
           git apply --check --whitespace=nowarn "$INC_PATCH"
           git apply --whitespace=nowarn "$INC_PATCH"
@@ -81,8 +84,10 @@ jobs:
           git apply --whitespace=nowarn "$FIX_PATCH"
           git apply --check --whitespace=nowarn "$FIX2_PATCH"
           git apply --whitespace=nowarn "$FIX2_PATCH"
-          echo "Applied V2.1 incremental + fix-round-1 + fix-round-2 cleanly (SHA256 verified)."
-          cat "$V2_PATCH" "$INC_PATCH" "$FIX_PATCH" "$FIX2_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.7-v2.1-full.patch"
+          git apply --check --whitespace=nowarn "$FIX3_PATCH"
+          git apply --whitespace=nowarn "$FIX3_PATCH"
+          echo "Applied V2.1 incremental + fix-round-1 + fix-round-2 + fix-round-3 cleanly (SHA256 verified)."
+          cat "$V2_PATCH" "$INC_PATCH" "$FIX_PATCH" "$FIX2_PATCH" "$FIX3_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.7-v2.1-full.patch"
           echo "SOURCE_DIR=$RUNNER_TEMP/work/src" >> "$GITHUB_ENV"
 
       - name: Build unsigned iOS app (Release)
