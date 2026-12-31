@@ -605,4 +605,3 @@ index 6cd23d8..de8ee5b 100644
  
          let desiredCurrent = displayed?.url
          let desiredPending = (incoming?.url != desiredCurrent) ? incoming?.url : nil
-\ No newline at end of file
