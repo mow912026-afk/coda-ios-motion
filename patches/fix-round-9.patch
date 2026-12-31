@@ -39,4 +39,646 @@ index a77cead..59e183a 100644
                  motionTrack: albumMotionTrack
              ) { albumImmersiveActions(album) }
              .padding(.bottom, -Theme.Spacing.section)
- diff --git a/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift b/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
+diff --git a/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift b/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
+index 8d0c8c3..c7ab8f8 100644
+--- a/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
++++ b/Sources/Coda/Features/Detail/AlbumImmersiveHeader.swift
+@@ -1,28 +1,53 @@
+ #if os(iOS)
+ import SwiftUI
++import UIKit
++import Foundation
+ 
+-/// Album page immersive header (iPhone albums only): a full-width, uncropped 1:1
+-/// cover flush to the top of the screen (navigation bar floats over it), with
+-/// optional looping motion inside the cover frame and the bottom 20% dissolving
+-/// into the page's cover-extension background, then title / artist / metadata
+-/// and the 46pt glass action bar — no in-album search bar.
++/// Album page's current `base` colour plus `motionVisible`, delivered atomically.
++/// `motionVisible` (not raw colour) is the animation key: static<->video crossfades
++/// 0.45s alongside `staticStage`, while video->video (`motionVisible` unchanged) snaps
++/// on the same frame as `NowPlayingMotionCover.baseLayer` (`promoteIncoming`).
++struct AlbumImmersiveBaseStyle: Equatable {
++    var color: Color
++    var motionVisible: Bool
++}
++
++struct AlbumImmersiveBaseColorKey: PreferenceKey {
++    static var defaultValue: AlbumImmersiveBaseStyle? = nil
++    static func reduce(value: inout AlbumImmersiveBaseStyle?, nextValue: () -> AlbumImmersiveBaseStyle?) {
++        value = nextValue() ?? value
++    }
++}
++
++/// Album page A header (iPhone albums only): full-width 3:4 top stage flush to
++/// screen edges; motion uses the exact Now Playing non-square component (bottom
++/// melt + base layer + top scrim, default squareCoverMode = false). Static cover
++/// is shown in the same stage when motion is off/unavailable (uncropped square
++/// full-width cover melting into `base`, never a separate inset box). Title sits
++/// on the melt tail; artist / metadata / 46pt glass action bar below stay put.
+ struct AlbumImmersiveHeader<Actions: View>: View {
+     let artworkURL: String?
+     let title: String
+     let subtitle: String
+     let avatarURL: String?
+     let metadataText: String
++    var artistID: Int? = nil
+     var motionTrack: Track? = nil
+     var isLoading = false
+     @ViewBuilder var actions: () -> Actions
+ 
+-    @State private var assets: DetailArtworkAssets?
++    @State private var staticBaseColor: Color?
+     @State private var restMinY: CGFloat?
+     @State private var isHeaderVisible = true
+     @StateObject private var motionModel = MotionCoverModel()
+     @ObservedObject private var settings = SettingsManager.shared
+     @Environment(\.scenePhase) private var scenePhase
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
++    @Environment(\.openDestination) private var openDestination
++
++    private static var fallbackBase: Color {
++        Color(red: 0.12, green: 0.12, blue: 0.13)
++    }
+ 
+     private var motionEnabled: Bool { settings.motionCoverEnabled && !reduceMotion }
+ 
+@@ -36,28 +61,55 @@ struct AlbumImmersiveHeader<Actions: View>: View {
+         return "\(track.provider.rawValue):\(track.id):\(flags)"
+     }
+ 
+-    private var topScrimOpacity: Double {
+-        guard let assets else { return 0.22 }
+-        return min(0.42, max(0.16, DetailArtworkPalette.topScrimAlpha(topLuminance: assets.topLuminance) * 0.75))
++    /// Same predicate Now Playing uses to hide its still cover: stays true during
++    /// hold/dissolve so the page never flips back to static mid-handoff.
++    private var motionVisible: Bool { motionEnabled && motionModel.screenHasMotion }
++
++    /// Matches NowPlayingMotionCover's baseLayer color (`displayed ?? incoming`).
++    private var currentBaseColor: Color {
++        if motionVisible, let b = motionModel.displayed?.base ?? motionModel.incoming?.base {
++            return b
++        }
++        return staticBaseColor ?? Self.fallbackBase
++    }
++
++    private var canOpenArtist: Bool {
++        guard !isLoading, let artistID, artistID != 0 else { return false }
++        return !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+     }
+ 
+     var body: some View {
+         VStack(alignment: .leading, spacing: 0) {
+-            cover
+-            infoBlock
++            topStage
++            artistBlock
+                 .padding(.horizontal, Theme.Spacing.phonePage)
+-                .padding(.top, Theme.Spacing.small)
++            if isLoading {
++                SkeletonView(cornerRadius: 4)
++                    .frame(width: 170, height: 20)
++                    .padding(.horizontal, Theme.Spacing.phonePage)
++                    .padding(.top, Theme.Spacing.micro)
++            } else if !metadataText.isEmpty {
++                Text(metadataText)
++                    .font(Theme.Typography.secondary)
++                    .foregroundStyle(.white.opacity(0.68))
++                    .lineLimit(1)
++                    .minimumScaleFactor(0.85)
++                    .padding(.horizontal, Theme.Spacing.phonePage)
++                    .padding(.top, Theme.Spacing.micro)
++            }
+             actions()
+                 .padding(.horizontal, Theme.Spacing.phonePage)
+-                .padding(.top, Theme.Spacing.component)
++                .padding(.top, Theme.Spacing.tight)
+         }
++        .preference(key: AlbumImmersiveBaseColorKey.self, value: AlbumImmersiveBaseStyle(color: currentBaseColor, motionVisible: motionVisible))
+         .task(id: artworkURL) {
+-            guard let url = artworkURL.flatMap(URL.init(string:)) else { return }
+-            let provider = DetailArtworkProvider.shared
+-            if let cached = await provider.cachedAssets(for: url) { assets = cached; return }
+-            if let loaded = await provider.assets(for: url), !Task.isCancelled { assets = loaded }
++            await loadStaticBaseColor()
+         }
+-        .task(id: motionTrackKey) {
++        // Re-run on return from a pushed page to resume an interrupted lookup.
++        // Hidden transitions are ignored (never clear an already-shown cover);
++        // an already-displayed video hits the reducer's select guard and returns [].
++        .task(id: "\(motionTrackKey)|\(isHeaderVisible)") {
++            guard isHeaderVisible else { return }
+             guard motionEnabled, let track = motionTrack, !isLoading else {
+                 await motionModel.load(nil)
+                 return
+@@ -71,113 +123,192 @@ struct AlbumImmersiveHeader<Actions: View>: View {
+         }
+     }
+ 
+-    private var cover: some View {
++    private var topStage: some View {
+         GeometryReader { geo in
+             let width = geo.size.width
++            let mediaH = width * 4 / 3
+             let minY = geo.frame(in: .global).minY
+             let stretch = reduceMotion ? 0 : min(width * 0.4, max(0, minY - (restMinY ?? minY)))
+-            let scale = 1 + stretch / max(1, width)
+-            ZStack {
+-                if isLoading {
+-                    SkeletonView(cornerRadius: 0)
+-                        .frame(width: width, height: width)
+-                } else {
+-                    ZStack {
+-                        // Square frame on square artwork: static cover is always
+-                        // underneath, so there is no blank or black flash while a
+-                        // motion loop resolves; motion fades in over its first frame.
+-                        CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false)
+-                            .frame(width: width, height: width)
+-                            .clipped()
+-
+-                        NowPlayingMotionCover(displayed: motionModel.displayed,
+-                                              incoming: motionModel.incoming,
+-                                              incomingReady: motionModel.incomingReady,
+-                                              dissolving: motionModel.dissolving,
+-                                              playing: scenePhase == .active && isHeaderVisible,
+-                                              onFirstFrame: { motionModel.markFirstFrame($0) },
+-                                              onDissolveComplete: { motionModel.dissolveFinished() },
+-                                              squareCoverMode: true)
+-                            .frame(width: width, height: width)
+-                            .allowsHitTesting(false)
+-                            .accessibilityHidden(true)
+-                    }
+-                    // Alpha mask (not a solid-colour overlay): the bottom 20%
+-                    // dissolves directly into the continuous C-extension background
+-                    // behind it, reaching zero cover alpha at the bottom edge so
+-                    // there can never be a horizontal seam.
+-                    .mask {
+-                        LinearGradient(stops: [
+-                            .init(color: .black, location: 0.80),
+-                            .init(color: .black.opacity(0.675), location: 0.87),
+-                            .init(color: .black.opacity(0.35), location: 0.94),
+-                            .init(color: .clear, location: 1.0)
+-                        ], startPoint: .top, endPoint: .bottom)
+-                    }
+-
+-                    // Gentle adaptive top veil keeps status bar and back button legible.
+-                    LinearGradient(colors: [Color.black.opacity(topScrimOpacity), Color.clear],
+-                                   startPoint: .top, endPoint: .bottom)
+-                        .frame(width: width, height: min(140, width * 0.34))
+-                        .frame(width: width, height: width, alignment: .top)
++            let scale = 1 + stretch / max(1, mediaH)
++            ZStack(alignment: .topLeading) {
++                currentBaseColor
++                    .allowsHitTesting(false)
++
++                ZStack(alignment: .topLeading) {
++                    NowPlayingMotionCover(displayed: motionModel.displayed,
++                                          incoming: motionModel.incoming,
++                                          incomingReady: motionModel.incomingReady,
++                                          dissolving: motionModel.dissolving,
++                                          playing: scenePhase == .active && isHeaderVisible && motionEnabled,
++                                          onFirstFrame: { motionModel.markFirstFrame($0) },
++                                          onDissolveComplete: { motionModel.dissolveFinished() })
++                        .frame(width: width, height: mediaH)
++                        .allowsHitTesting(false)
++                        .accessibilityHidden(true)
++
++                    staticStage(width: width, mediaHeight: mediaH)
++                        .opacity(motionVisible ? 0 : 1)
++                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: motionVisible)
+                         .allowsHitTesting(false)
++                        .accessibilityHidden(true)
++
++                    // Soft bell scrim behind the title band: keeps white title
++                    // >= 4.5:1 even over a pure-white video frame at melt alpha.
++                    LinearGradient(stops: [
++                        .init(color: .clear, location: 0),
++                        .init(color: .black.opacity(0.44), location: 0.5),
++                        .init(color: .clear, location: 1)
++                    ], startPoint: .top, endPoint: .bottom)
++                        .frame(width: width, height: 76)
++                        .offset(y: width * (413.5 / 393.0))
++                        .opacity(motionVisible ? 1 : 0)
++                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: motionVisible)
++                        .allowsHitTesting(false)
++
++                    // Solid bridge over the melt tail where video mask alpha is already 0
++                    // (0.97..1 of mediaH) and the static cover image is long gone. Animated on
++                    // `motionVisible` (matching staticStage's own animation key) so static<->video
++                    // crossfades 0.45s while video->video snaps in sync with `baseLayer`.
++                    Rectangle()
++                        .fill(currentBaseColor)
++                        .frame(width: width, height: mediaH * 0.03, alignment: .topLeading)
++                        .offset(y: mediaH * 0.97)
++                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: motionVisible)
++                        .allowsHitTesting(false)
++                        .accessibilityHidden(true)
+                 }
++                .frame(width: width, height: mediaH, alignment: .topLeading)
++                .clipped()
++                .scaleEffect(scale, anchor: .top)
++                .offset(y: -stretch)
++
++                titleView
++                    .padding(.horizontal, Theme.Spacing.phonePage)
++                    .padding(.top, width * (438.0 / 393.0))
+             }
+-            .frame(width: width, height: width)
+-            .clipped()
+-            .scaleEffect(scale, anchor: .top)
+-            .offset(y: -stretch)
++            .frame(width: width, height: mediaH, alignment: .topLeading)
+             .onAppear { if restMinY == nil { restMinY = minY } }
+         }
+-        .aspectRatio(1, contentMode: .fit)
++        .aspectRatio(3.0 / 4.0, contentMode: .fit)
+     }
+ 
+-    private var infoBlock: some View {
+-        VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+-            if isLoading {
+-                SkeletonView(cornerRadius: 4)
+-                    .frame(width: 200, height: 26)
+-            } else {
+-                Text(title)
+-                    .font(Theme.Typography.detailTitle)
+-                    .foregroundStyle(.white)
+-                    .lineLimit(2)
+-                    .minimumScaleFactor(0.85)
+-                    .accessibilityAddTraits(.isHeader)
+-                    // Existing bar machinery shows the inline title once this
+-                    // scrolls past the top; no custom scroll listener needed.
+-                    .appMainTitle()
+-            }
+-            HStack(spacing: Theme.Spacing.small) {
+-                if let avatarURL {
+-                    CachedAsyncImage(url: avatarURL.resizedImageURL(80), animated: false) {
+-                        Image(systemName: "person.crop.circle.fill")
+-                            .resizable().foregroundStyle(.white.opacity(0.7))
+-                    }
+-                    .frame(width: 20, height: 20)
+-                    .clipShape(Circle())
++    private func staticStage(width: CGFloat, mediaHeight: CGFloat) -> some View {
++        let base = staticBaseColor ?? Self.fallbackBase
++        return ZStack(alignment: .topLeading) {
++            base
++            if !isLoading {
++                CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false) {
++                    base
+                 }
+-                if isLoading {
+-                    SkeletonView(cornerRadius: 4).frame(width: 120, height: 16)
+-                } else {
+-                    Text(subtitle)
+-                        .font(Theme.Typography.secondary)
+-                        .foregroundStyle(.white.opacity(0.88))
+-                        .lineLimit(1)
++                .frame(width: width, height: width)
++                .clipped()
++                .mask {
++                    LinearGradient(stops: [
++                        .init(color: .black, location: 0.60),
++                        .init(color: .black.opacity(0.82), location: 0.73),
++                        .init(color: .black.opacity(0.28), location: 0.87),
++                        .init(color: .clear, location: 0.99)
++                    ], startPoint: .top, endPoint: .bottom)
+                 }
++                LinearGradient(colors: [Color.black.opacity(0.28), Color.clear],
++                               startPoint: .top, endPoint: .bottom)
++                    .frame(width: width, height: 110)
++                    .allowsHitTesting(false)
+             }
+-            .padding(.top, Theme.Spacing.micro)
+-            if isLoading {
+-                SkeletonView(cornerRadius: 4).frame(width: 170, height: 16)
+-            } else if !metadataText.isEmpty {
+-                Text(metadataText)
+-                    .font(Theme.Typography.secondary)
+-                    .foregroundStyle(.white.opacity(0.68))
+-                    .lineLimit(1)
+-                    .minimumScaleFactor(0.85)
++        }
++        .frame(width: width, height: mediaHeight, alignment: .topLeading)
++        .clipped()
++    }
++
++    @ViewBuilder
++    private var titleView: some View {
++        if isLoading {
++            SkeletonView(cornerRadius: 4)
++                .frame(width: 200, height: 26)
++                .frame(maxWidth: .infinity, alignment: .leading)
++        } else {
++            Text(title)
++                .font(Theme.Typography.detailTitle)
++                .foregroundStyle(.white)
++                .lineLimit(2)
++                .minimumScaleFactor(0.85)
++                .accessibilityAddTraits(.isHeader)
++                .appMainTitle()
++                .frame(maxWidth: .infinity, alignment: .leading)
++        }
++    }
++
++    @ViewBuilder
++    private var artistBlock: some View {
++        if isLoading {
++            HStack(spacing: Theme.Spacing.small) {
++                SkeletonView(cornerRadius: 10).frame(width: 20, height: 20)
++                SkeletonView(cornerRadius: 4).frame(width: 120, height: 16)
++            }
++            .frame(maxWidth: .infinity, alignment: .leading)
++        } else if canOpenArtist, let artistID {
++            Button {
++                openDestination(.artist(artistID))
++            } label: {
++                artistLabel
++                    .contentShape(Rectangle().inset(by: -6))
++            }
++            .buttonStyle(.plain)
++            .accessibilityLabel("打开歌手：\(subtitle)")
++            .accessibilityIdentifier("albumHeaderArtist")
++        } else {
++            artistLabel
++        }
++    }
++
++    private var artistLabel: some View {
++        HStack(spacing: Theme.Spacing.small) {
++            if let avatarURL {
++                CachedAsyncImage(url: avatarURL.resizedImageURL(80), animated: false) {
++                    Image(systemName: "person.crop.circle.fill")
++                        .resizable().foregroundStyle(.white.opacity(0.7))
++                }
++                .frame(width: 20, height: 20)
++                .clipShape(Circle())
+             }
++            Text(subtitle)
++                .font(Theme.Typography.secondary)
++                .foregroundStyle(.white.opacity(0.9))
++                .lineLimit(1)
++        }
++    }
++
++    private func loadStaticBaseColor() async {
++        guard let url = artworkURL?.resizedImageURL(1536) else {
++            staticBaseColor = nil
++            return
+         }
+-        .frame(maxWidth: .infinity, alignment: .leading)
++        if let cached = ImageCache.shared.cachedImage(for: url),
++           let color = Self.edgeBaseColor(from: cached) {
++            staticBaseColor = color
++            return
++        }
++        let loaded = await ImageCache.shared.image(for: url)
++        guard !Task.isCancelled, let loaded, let color = Self.edgeBaseColor(from: loaded) else { return }
++        staticBaseColor = color
++    }
++
++    /// Identical sampling to MotionCover.load: average bottom 10% strip and pass
++    /// through MotionCover.readable (luminance <= 0.16), so static `base` and video
++    /// `base` come from one colour pipeline.
++    private static func edgeBaseColor(from image: PlatformImage) -> Color? {
++        guard let frame = image.cgImageRef, frame.width > 0, frame.height > 0 else { return nil }
++        let w = CGFloat(frame.width)
++        let h = CGFloat(frame.height)
++        let strip = CGRect(x: 0, y: h * 9 / 10, width: w, height: max(1, h / 10))
++        guard let edge = frame.cropping(to: strip) else { return nil }
++        var pixel = [UInt8](repeating: 0, count: 4)
++        guard let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
++                                      space: CGColorSpaceCreateDeviceRGB(),
++                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
++        context.interpolationQuality = .medium
++        context.draw(edge, in: CGRect(x: 0, y: 0, width: 1, height: 1))
++        return MotionCover.readable(pixel.prefix(3).map { Double($0) / 255 })
+     }
+ }
+ 
+diff --git a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
+index b9bfe7d..3133d69 100644
+--- a/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
++++ b/Sources/Coda/Features/Detail/DetailArtworkBackground.swift
+@@ -331,6 +331,8 @@ struct DetailArtworkBackground: ViewModifier {
+     var enabled = true
+     // `var` (not `let`) so the memberwise initializer accepts a style argument.
+     var style: Style = .styleA
++    var flatBaseOverride: Color? = nil
++    var flatBaseMotionVisible: Bool = false
+     @Environment(\.colorScheme) private var systemScheme
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+     @State private var assets: DetailArtworkAssets?
+@@ -356,7 +358,19 @@ struct DetailArtworkBackground: ViewModifier {
+     }
+ 
+     private var surface: Color {
+-        effectiveStyle == .immersive ? palette.immersiveBackground : palette.background
++        if let activeFlatBase { return activeFlatBase }
++        return effectiveStyle == .immersive ? palette.immersiveBackground : palette.background
++    }
++
++    /// Optional flat `base` fill for the A album header: keeps all navigation-bar
++    /// tint, safe-area background and dark color-scheme plumbing, and only skips
++    /// the C① glow/stops drawing layers. nil everywhere else.
++    private var activeFlatBase: Color? {
++        #if os(iOS)
++        return usesArtworkBackground && effectiveStyle == .immersive ? flatBaseOverride : nil
++        #else
++        return nil
++        #endif
+     }
+ 
+     func body(content: Content) -> some View {
+@@ -368,7 +382,7 @@ struct DetailArtworkBackground: ViewModifier {
+                             // Keep the base opaque while complete background layers dissolve.
+                             DetailArtworkAssets.fallback(dark: true).background
+                             artworkLayer(palette, size: geometry.size)
+-                                .id(backgroundID)
++                                .id(activeFlatBase == nil ? backgroundID : -1)
+                                 // Keep outgoing layers opaque until the incoming layer
+                                 // covers them, avoiding a gray dip halfway through a dissolve.
+                                 .transition(reduceMotion ? .identity : .asymmetric(
+@@ -419,7 +433,11 @@ struct DetailArtworkBackground: ViewModifier {
+ 
+     private func artworkLayer(_ palette: DetailArtworkAssets, size: CGSize) -> some View {
+         ZStack {
+-            if effectiveStyle == .immersive {
++            if let flat = activeFlatBase {
++                Rectangle()
++                    .fill(flat)
++                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: flatBaseMotionVisible)
++            } else if effectiveStyle == .immersive {
+                 // C① static cover-light extension: opaque deep base gradient +
+                 // fixed blurred still-cover glow (screen blend, fading downward).
+                 // No video frames here, so the background never jumps as motion plays.
+diff --git a/Sources/Coda/Features/Shared/TrackList.swift b/Sources/Coda/Features/Shared/TrackList.swift
+index e50b87c..106eb8d 100644
+--- a/Sources/Coda/Features/Shared/TrackList.swift
++++ b/Sources/Coda/Features/Shared/TrackList.swift
+@@ -1,5 +1,9 @@
+ import SwiftUI
+ import Combine
++import Foundation
++#if os(iOS)
++import UIKit
++#endif
+ 
+ enum TrackRowStyle {
+     /// Artwork + album column (playlists, search, daily).
+@@ -111,6 +115,7 @@ struct TrackRow: View {
+     private let player = PlayerService.shared
+     @ObservedObject private var playback = TrackRowPlaybackState.shared
+     @Environment(\.openDestination) private var openDestination
++    @Environment(\.pushedDestination) private var pushedDestination
+     @Environment(\.colorScheme) private var colorScheme
+     @ScaledMetric(relativeTo: .body) private var compactArtworkSize: CGFloat = Theme.Layout.trackArtworkSize
+     @ScaledMetric(relativeTo: .body) private var compactRowHeight: CGFloat = Theme.Layout.trackRowHeight
+@@ -205,10 +210,15 @@ struct TrackRow: View {
+                 HStack(spacing: Theme.Spacing.tight + 2) {
+                     if showsPlatformMarks { PlatformMarkRow(providers: versions.map(\.provider), size: 14) }
+                     if showsAlbumSubtitle, !track.album.name.isEmpty {
+-                        Text("\(track.artistNames)\(!isCompact && style == .likedMusic ? " · " : " - ")\(track.album.name)")
+-                            .font(Theme.Typography.secondary)
+-                            .foregroundStyle(.secondary)
+-                            .lineLimit(1)
++                        #if os(iOS)
++                        if UIDevice.current.userInterfaceIdiom == .phone {
++                            albumSubtitleLinks
++                        } else {
++                            albumSubtitlePlainText
++                        }
++                        #else
++                        albumSubtitlePlainText
++                        #endif
+                     } else {
+                         artistLinks
+                     }
+@@ -356,6 +366,83 @@ struct TrackRow: View {
+         }
+     }
+ 
++    /// Original single-line subtitle verbatim, used on iPad and macOS.
++    private var albumSubtitlePlainText: some View {
++        Text("\(track.artistNames)\(!isCompact && style == .likedMusic ? " · " : " - ")\(track.album.name)")
++            .font(Theme.Typography.secondary)
++            .foregroundStyle(.secondary)
++            .lineLimit(1)
++    }
++
++    #if os(iOS)
++    /// iPhone-only linked subtitle: tappable artist / album segments with real IDs;
++    /// ID==0 or the album already on screen degrades to plain Text (no dead button).
++    private var albumSubtitleLinks: some View {
++        let linkedArtists = track.artists.filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
++        return HStack(spacing: 0) {
++            if linkedArtists.isEmpty {
++                Text(track.artistNames)
++                    .font(Theme.Typography.secondary)
++                    .foregroundStyle(.secondary)
++                    .lineLimit(1)
++                    .layoutPriority(1)
++            } else {
++                HStack(spacing: 0) {
++                    ForEach(Array(linkedArtists.enumerated()), id: \.offset) { pair in
++                        if pair.offset > 0 {
++                            Text(" / ")
++                                .font(Theme.Typography.secondary)
++                                .foregroundStyle(.secondary)
++                                .fixedSize()
++                        }
++                        if pair.element.id != 0 {
++                            Button {
++                                openDestination(.artist(pair.element.id))
++                            } label: {
++                                Text(pair.element.name)
++                                    .font(Theme.Typography.secondary)
++                                    .foregroundStyle(.secondary)
++                                    .lineLimit(1)
++                                    .contentShape(Rectangle())
++                            }
++                            .buttonStyle(.plain)
++                            .accessibilityLabel("打开歌手：\(pair.element.name)")
++                        } else {
++                            Text(pair.element.name)
++                                .font(Theme.Typography.secondary)
++                                .foregroundStyle(.secondary)
++                                .lineLimit(1)
++                        }
++                    }
++                }
++                .layoutPriority(1)
++            }
++
++            if track.album.id != 0, pushedDestination != Destination.album(track.album.id) {
++                Button {
++                    openDestination(.album(track.album.id))
++                } label: {
++                    Text(" - \(track.album.name)")
++                        .font(Theme.Typography.secondary)
++                        .foregroundStyle(.secondary)
++                        .lineLimit(1)
++                        .contentShape(Rectangle())
++                }
++                .buttonStyle(.plain)
++                .layoutPriority(1)
++                .accessibilityLabel("打开专辑：\(track.album.name)")
++            } else {
++                Text(" - \(track.album.name)")
++                    .font(Theme.Typography.secondary)
++                    .foregroundStyle(.secondary)
++                    .lineLimit(1)
++                    .layoutPriority(1)
++            }
++        }
++        .frame(maxWidth: .infinity, alignment: .leading)
++    }
++    #endif
++
+     @ViewBuilder
+     private var artistLinks: some View {
+         #if os(iOS)
+@@ -1228,4 +1315,4 @@ private struct TrackRowVisibilityProbe: View {
+     let onVisibilityChange: (Bool) -> Void
+     var body: some View { Color.clear }
+ }
+-#endif
++#endif
+\ No newline at end of file
+diff --git a/Sources/Coda/Features/Shared/TrackListScrollView.swift b/Sources/Coda/Features/Shared/TrackListScrollView.swift
+index d978847..93a2630 100644
+--- a/Sources/Coda/Features/Shared/TrackListScrollView.swift
++++ b/Sources/Coda/Features/Shared/TrackListScrollView.swift
+@@ -764,13 +764,15 @@ extension View {
+ private struct MusicLibraryArtworkBackground: ViewModifier {
+     let artworkURL: String?
+     var style: DetailArtworkBackground.Style = .styleA
++    var flatBaseOverride: Color? = nil
++    var flatBaseMotionVisible: Bool = false
+ 
+     // Wrap the content so the artwork's light/dark verdict also sets the
+     // foreground color scheme (white text on dark art, black on light art).
+     // Off the phone layout, DetailArtworkBackground falls back to the plain
+     // library background.
+     func body(content: Content) -> some View {
+-        content.modifier(DetailArtworkBackground(artworkURL: artworkURL, style: style))
++        content.modifier(DetailArtworkBackground(artworkURL: artworkURL, style: style, flatBaseOverride: flatBaseOverride, flatBaseMotionVisible: flatBaseMotionVisible))
+     }
+ }
+ 
+@@ -779,4 +781,16 @@ extension View {
+                                        style: DetailArtworkBackground.Style = .styleA) -> some View {
+         modifier(MusicLibraryArtworkBackground(artworkURL: artworkURL, style: style))
+     }
++
++    /// Overload used by the A album header to supply its current `base` colour and
++    /// `motionVisible` animation flag. No default on `flatBaseOverride`, so two-argument
++    /// calls everywhere else keep resolving to the original overload unchanged.
++    func musicLibraryArtworkBackground(_ artworkURL: String?,
++                                       style: DetailArtworkBackground.Style,
++                                       flatBaseOverride: Color?,
++                                       flatBaseMotionVisible: Bool = false) -> some View {
++        modifier(MusicLibraryArtworkBackground(artworkURL: artworkURL, style: style,
++                                               flatBaseOverride: flatBaseOverride,
++                                               flatBaseMotionVisible: flatBaseMotionVisible))
++    }
+ }
