@@ -1,4 +1,3 @@
-
 name: build-ios-v2
 on:
   push:
@@ -83,7 +82,7 @@ jobs:
           if command -v sha256sum >/dev/null 2>&1; then
             printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" | sha256sum -c -
           else
-            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" | shasum -a 256 -c -
+            printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" | shasum -a 256 -c -
           fi
           git apply --check --whitespace=nowarn "$INC_PATCH"
           git apply --whitespace=nowarn "$INC_PATCH"
@@ -135,9 +134,9 @@ jobs:
           ls -lh "$IPA"
           echo "IPA_PATH=$IPA" >> "$GITHUB_ENV"
           EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")
-          echo "Binary MotionBackgroundResolverV2 symbol count:" 
+          echo "Binary MotionBackgroundResolverV2 symbol count:"
           strings "$APP/$EXE" | grep -c "MotionBackgroundResolverV2" || true
-          echo "Binary NcmMotionClientV2 symbol count:" 
+          echo "Binary NcmMotionClientV2 symbol count:"
           strings "$APP/$EXE" | grep -c "NcmMotionClientV2" || true
 
       - name: Publish IPA and build log to rolling pre-release
