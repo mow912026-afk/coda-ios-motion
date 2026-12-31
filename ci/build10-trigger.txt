@@ -1,3 +1,5 @@
-Build 10 (fix-round-8) trigger
-Base: 01ecd40a211b95dc83e252f3ee306deb060f0a0a
-fix-round-8 sha256: 26a11455377632e5a1057173b06ea2c806ed0a82525139022de6014d8ed3e93d
+Build 10 retry triggered at 2026-12-31 16:38 CST.
+Previous attempt run_id=52930758907 failed only on ToolbarBackgroundVisibility type name (iOS 18+) at AlbumDetailView.swift:152-153.
+Fix: leading-dot .hidden / .automatic overload matching AppNavigationBarBackground.swift:179.
+Baseline recipe commit: 35ce087716bfd6a9247c1bf05a4cea399455b059
+patches/fix-round-8.patch sha256: cc4016e471603c6ee7f0ee96ca8da5bdaf225c6dc2f46a99db3566ae28b25a37
