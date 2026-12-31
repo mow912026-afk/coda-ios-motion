@@ -1,0 +1,3 @@
+trigger: album A header (fix-round-9)
+recipe_commit: b1571cd5752a9ad576f85ac77d714ed8016c8921
+fix9_sha256: bc40ecd61a1d35cbf5936ef69dba46202e7a4caebefd9724b64bad22b63c84b6
