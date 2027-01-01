@@ -1,0 +1,1049 @@
+diff --git a/Sources/Coda/Features/Player/NowPlayingFluidBackground.swift b/Sources/Coda/Features/Player/NowPlayingFluidBackground.swift
+index bdab7d7..9f5e8db 100644
+--- a/Sources/Coda/Features/Player/NowPlayingFluidBackground.swift
++++ b/Sources/Coda/Features/Player/NowPlayingFluidBackground.swift
+@@ -11,6 +11,8 @@ struct NowPlayingFluidBackground: View {
+     let artworkKey: String?
+     let colors: ArtworkColors
+     let playing: Bool
++    var lyricsFocused: Bool = false
++    @ObservedObject private var settings = SettingsManager.shared
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+     @Environment(\.colorScheme) private var colorScheme
+     @Environment(\.colorSchemeContrast) private var contrast
+@@ -32,10 +34,24 @@ struct NowPlayingFluidBackground: View {
+     }
+ 
+     var body: some View {
+-        FluidBackgroundSurface(artwork: artwork, artworkKey: artworkKey, colors: colors,
++        let resolvedIntensity: BackgroundMotionIntensity = {
++            #if os(iOS)
++            // Tier 1 is the safety net: reduced motion, low power or serious
++            // thermal pressure always rest the surface, no UI knob needed.
++            if reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
++                || ProcessInfo.processInfo.thermalState == .serious
++                || ProcessInfo.processInfo.thermalState == .critical {
++                return .soft
++            }
++            return settings.backgroundMotionIntensity
++            #else
++            return .soft
++            #endif
++        }()
++        return FluidBackgroundSurface(artwork: artwork, artworkKey: artworkKey, colors: colors,
+             running: playing && !reduceMotion && allowsAnimation && visibility.isVisible,
+             dark: colorScheme == .dark, increasedContrast: contrast == .increased,
+-            reduceMotion: reduceMotion)
++            reduceMotion: reduceMotion, intensity: resolvedIntensity, lyricsFocused: lyricsFocused)
+             .allowsHitTesting(false)
+             .accessibilityHidden(true)
+             .ignoresSafeArea()
+@@ -50,6 +66,8 @@ private struct FluidBackgroundSurface: PlatformViewRepresentable {
+     let dark: Bool
+     let increasedContrast: Bool
+     let reduceMotion: Bool
++    let intensity: BackgroundMotionIntensity
++    let lyricsFocused: Bool
+ 
+     #if os(macOS)
+     func makeNSView(context: Context) -> FluidBackgroundNativeView { makeView() }
+@@ -67,7 +85,8 @@ private struct FluidBackgroundSurface: PlatformViewRepresentable {
+ 
+     private func update(_ view: FluidBackgroundNativeView) {
+         view.update(artwork: artwork, artworkKey: artworkKey, colors: colors, running: running, dark: dark,
+-                    increasedContrast: increasedContrast, reduceMotion: reduceMotion)
++                    increasedContrast: increasedContrast, reduceMotion: reduceMotion,
++                    intensity: intensity, lyricsFocused: lyricsFocused)
+     }
+ }
+ 
+@@ -98,6 +117,16 @@ struct FluidBackgroundMotion {
+     private(set) var detail: Double = 0
+     private var pulseTarget: Double = 0
+     private var melodyPulseTarget: Double = 0
++    /// Fast beat envelopes used only by `medium` / `strong` modes; `soft` keeps
++    /// these at zero so the rendered picture is identical to upstream.
++    private(set) var kickLevel: Double = 0
++    private(set) var snareLevel: Double = 0
++    private var kickTarget: Double = 0
++    private var snareTarget: Double = 0
++    /// Groove-only leaky peak-hold ripple: envelope and seconds since its kick.
++    private(set) var ripple: Double = 0
++    private(set) var rippleAge: Double = 0
++    private var rippleTarget: Double = 0
+ 
+     /// Kick and bass breathe slowest; air is quickest but drawn smallest.
+     private static let rise: [Double] = [0.06, 0.06, 0.07, 0.07, 0.05, 0.05]
+@@ -118,7 +147,18 @@ struct FluidBackgroundMotion {
+     /// True once every spot has come to rest, so a paused player can stop drawing.
+     var isAtRest: Bool {
+         energy < 0.001 && pulse < 0.001 && melodyPulse < 0.001 && melody < 0.001 && detail < 0.001
+-            && bands.allSatisfy { $0 < 0.001 }
++            && kickLevel < 0.001 && snareLevel < 0.001 && ripple < 0.001 && bands.allSatisfy { $0 < 0.001 }
++    }
++
++    /// Groove keeps a lower floor so moderate kicks still land and the surface
++    /// stays energetic; only near-silence rests.
++    private static func gateGroove(_ t: Double) -> Double {
++        guard t.isFinite else { return 0 }
++        let x = min(max(t, 0), 1)
++        if x <= 0.15 { return 0 }
++        if x >= 0.45 { return 1 }
++        let u = (x - 0.15) / 0.30
++        return u * u * (3 - 2 * u)
+     }
+ 
+     /// - Parameters:
+@@ -127,7 +167,8 @@ struct FluidBackgroundMotion {
+     ///   - melodyOnset: Melodic onset strength from the audio thread, `0...1`.
+     ///   - flowing: False while paused: the spots settle but the flow holds its place.
+     mutating func advance(delta: Double, levels: [Double], bassOnset: Double = 0, melodyOnset: Double = 0,
+-                          flowing: Bool = true) {
++                          flowing: Bool = true, intensity: BackgroundMotionIntensity = .soft,
++                          kickOnset: Double = 0, snareOnset: Double = 0, lyricsFocused: Bool = false) {
+         guard delta.isFinite else { return }
+         let dt = min(max(delta, 0), 0.1)
+         guard dt > 0 else { return }
+@@ -158,7 +199,66 @@ struct FluidBackgroundMotion {
+             total += bands[i]
+         }
+         let overall = total / Double(Self.bandCount)
+-        energy += (overall - energy) * (1 - exp(-dt / 0.8))
++        energy += (overall - energy) * (1 - exp(-dt / (intensity == .strong ? 0.5 : 0.8)))
++
++        guard intensity != .soft else {
++            kickLevel = 0
++            snareLevel = 0
++            kickTarget = 0
++            snareTarget = 0
++            return
++        }
++        if intensity == .strong {
++            // Mac groove port: gate with a lower floor so moderate kicks still
++            // land, cap 4.0, 25 ms attack / 0.3 s release — one hard punch per
++            // kick instead of a slow swell. Lyrics page damps the punch to 0.8.
++            let gate = Self.gateGroove(unit(kickOnset))
++            let driven = unit(kickOnset) * gate * (lyricsFocused ? 0.8 : 1.0)
++            let cap = 4.0
++            kickTarget = max(min(driven * cap, cap), kickTarget * exp(-dt / 0.3))
++            kickLevel += (kickTarget - kickLevel) * (1 - exp(-dt / (kickTarget > kickLevel ? 0.025 : 0.3)))
++            snareLevel = 0
++            snareTarget = 0
++            // Lenses amplified and phase-locked to the same kick envelope so
++            // the whole surface warps in unison instead of six jitters.
++            let sync = min(1.0, 0.35 + kickLevel * 0.5)
++            for i in 0..<Self.bandCount {
++                bands[i] = min(1.5, envelopes[i] * 1.5 * sync)
++            }
++            // Leaky peak-hold ripple on moderate kicks, boosted bigger than classic.
++            if driven > 0.35 && driven >= rippleTarget {
++                rippleTarget = min(1.4, driven * 1.4)
++                rippleAge = 0
++            }
++            rippleTarget *= exp(-dt / 0.5)
++            ripple += (rippleTarget - ripple) * (1 - exp(-dt / (rippleTarget > ripple ? 0.03 : 0.12)))
++            rippleAge += dt
++            if ripple < 0.001 {
++                ripple = 0
++                rippleAge = 0
++                rippleTarget = 0
++            }
++            if flowing {
++                time += dt * Self.flowRate * 0.7 * gate
++            }
++            return
++        }
++        // Beat modes: ~22 ms attack (a kick lands right on the beat), clean
++        // exponential release over a fraction of a beat, no double lag filter.
++        let kickGain = 0.95
++        let kickFall = 0.20
++        kickTarget = max(min(1.15, unit(kickOnset) * kickGain), kickTarget * exp(-dt / kickFall))
++        kickLevel += (kickTarget - kickLevel) * (1 - exp(-dt / 0.022))
++        let snareGain = 0.58
++        snareTarget = max(min(1.0, unit(snareOnset) * snareGain), snareTarget * exp(-dt / 0.14))
++        snareLevel += (snareTarget - snareLevel) * (1 - exp(-dt / 0.02))
++
++        // Low-frequency spot levels also swell directly on the kick transient.
++        bands[0] = min(1.15, bands[0] + kickLevel * 0.30)
++        bands[1] = min(1.10, bands[1] + kickLevel * 0.22)
++        if flowing {
++            time += dt * Self.flowRate * kickLevel * 0.32
++        }
+     }
+ 
+     /// Drops every spot to rest at once (Reduce Motion). The flow keeps its place.
+@@ -172,6 +272,13 @@ struct FluidBackgroundMotion {
+         melodyPulseTarget = 0
+         melody = 0
+         detail = 0
++        kickLevel = 0
++        snareLevel = 0
++        kickTarget = 0
++        snareTarget = 0
++        ripple = 0
++        rippleAge = 0
++        rippleTarget = 0
+     }
+ }
+ 
+@@ -205,10 +312,17 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
+         var melodyPulse: Float = 0
+         var melody: Float = 0
+         var detail: Float = 0
++        /// Appended together (16 bytes total) — MSL `Uniforms` mirrors exact order.
++        var kickPulse: Float = 0
++        var snarePulse: Float = 0
++        var intensityMode: Float = 0
++        var lyricsFocus: Float = 0
+ 
+         init(size: SIMD2<Float>, time: Float, darkness: Float, blend: Float, contrast: Float,
+              energy: Float = 0, bands: [Float] = [], pulse: Float = 0, melodyPulse: Float = 0,
+-             melody: Float = 0, detail: Float = 0) {
++             melody: Float = 0, detail: Float = 0,
++             kickPulse: Float = 0, snarePulse: Float = 0, intensityMode: Float = 0, lyricsFocus: Float = 0,
++             ripple: Float = 0, ripplePhase: Float = 0) {
+             self.size = size
+             self.time = time
+             self.darkness = darkness
+@@ -219,9 +333,15 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
+             self.melodyPulse = melodyPulse
+             self.melody = melody
+             self.detail = detail
++            self.kickPulse = kickPulse
++            self.snarePulse = snarePulse
++            self.intensityMode = intensityMode
++            self.lyricsFocus = lyricsFocus
+             func band(_ i: Int) -> Float { i < bands.count ? bands[i] : 0 }
+             bandsLow = SIMD4(band(0), band(1), band(2), band(3))
+-            bandsHigh = SIMD4(band(4), band(5), 0, 0)
++            // z/w carry the groove ripple (envelope / seconds since its kick);
++            // the lens loop only reads indices 0 and 1 of the high pair.
++            bandsHigh = SIMD4(band(4), band(5), ripple, ripplePhase)
+         }
+     }
+ 
+@@ -291,6 +411,7 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
+         float time, darkness, blend, contrast, energy, pulse;
+         float4 bandsLow, bandsHigh;
+         float melodyPulse, melody, detail;
++        float kickPulse, snarePulse, intensityMode, lyricsFocus;
+     };
+     vertex Vertex artworkFlowVertex(uint id [[vertex_id]]) {
+         float2 p = float2((id << 1) & 2, id & 2);
+@@ -312,7 +433,8 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
+         float2 point = (uv - 0.5) * u.size;
+         float side = max(u.size.x, u.size.y);
+         float t = u.time;
+-        float zoom = 1.0 + u.energy * 0.02 + lowSwell(u) * 0.053 + u.pulse * 0.06 + u.melodyPulse * 0.03;
++        float zoom = 1.0 + u.energy * 0.02 + lowSwell(u) * 0.053 + u.pulse * 0.06 + u.melodyPulse * 0.03
++            + u.kickPulse * 0.045 * (1.0 - 0.7 * u.lyricsFocus) + u.bandsHigh.z * 0.04;
+         // Independent, slow rotations reveal several regions of the same cover.
+         // The diagonal-sized base never exposes a corner in either orientation.
+         float2 base = rotatePoint(point, t * 0.065) / (length(u.size) * zoom) + 0.5;
+@@ -362,7 +484,11 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
+             // Stretched along a slowly turning axis: a loud band bends an ellipse.
+             float2 local = rotatePoint(delta, u.time * 0.05 + float(i) * 1.1);
+             local *= float2(1.0 / (1.0 + level * 0.60), 1.0 + level * 0.20);
+-            float radius = spotRadius[i] * (0.9 + level * 0.15);
++            float grooveSync = min(1.0, 0.35 + u.kickPulse * 0.5);
++            float spotExtra = (i == 0 || i == 1)
++                ? u.kickPulse * (i == 0 ? 0.24 : 0.19) * (u.intensityMode == 2.0 ? 1.5 * grooveSync : 1.0)
++                : u.snarePulse * 0.05;
++            float radius = spotRadius[i] * (0.9 + level * 0.15 + spotExtra);
+             float falloff = exp(-dot(local, local) / (radius * radius)) * level;
+             float2 twisted = rotatePoint(delta, spotTwist[i] * falloff);
+             float weight = falloff * spotLens[i];
+@@ -385,7 +511,8 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
+         float t = u.time;
+         float2 drift = float2(sin(t * 0.27) * 0.085, sin(t * 0.21) * 0.055) * shortSide;
+         float tilt = sin(t * 0.19) * 0.11;
+-        float breathing = 1.0 + u.energy * 0.013 + lowSwell(u) * 0.06 + u.pulse * 0.027;
++        float breathing = 1.0 + u.energy * 0.013 + lowSwell(u) * 0.06 + u.pulse * 0.027
++            + u.kickPulse * 0.035 * (1.0 - 0.65 * u.lyricsFocus);
+         float2 point = (lensUV - center) * u.size - drift;
+         float2 motifUV = rotatePoint(point, tilt) / (motifSize * breathing) + 0.5;
+         // Feather the cover into the moving colors so its rectangular edge disappears.
+@@ -407,11 +534,22 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
+         // Kicks and melodic notes fold at about 60% of the original accents'
+         // strength, eased by the motion model.
+         float fold = 0.065 + u.energy * 0.02 + lowSwell(u) * 0.08
+-            + u.pulse * 0.06 + u.melody * 0.04 + u.melodyPulse * 0.028;
++            + u.pulse * 0.06 + u.melody * 0.04 + u.melodyPulse * 0.028
++            + u.kickPulse * 0.05 * (u.intensityMode == 2.0 ? 1.2 : 1.0);
++        // Groove ripple: one soft ring walks outward from each strong kick and
++        // fades with its envelope. Zero in every other tier.
++        float rippleRing = 0.0;
++        if (u.bandsHigh.z > 0.001 && u.bandsHigh.w >= 0.0) {
++            float ringRadius = 0.14 + u.bandsHigh.w * 0.7;
++            rippleRing = u.bandsHigh.z * exp(-u.bandsHigh.w / 0.55)
++                * exp(-pow((length(p) - ringRadius) / 0.075, 2.0));
++        }
+         // Treble adds a small local ripple, never whole-surface expansion.
+         uv += float2(sin(p.y * 7.0 + t * 0.31), cos(p.x * 6.0 - t * 0.27)) * (u.detail * 0.008);
+         uv += float2(sin(p.y * 4.8 + t * 0.13), cos(p.x * 4.1 - t * 0.11)) * fold;
+-        uv = rotatePoint(uv - 0.5, sin(t * 0.10) * 0.13 + u.pulse * 0.04) * 0.84 + 0.5;
++        uv += p * rippleRing * 0.05;
++        uv = rotatePoint(uv - 0.5, sin(t * 0.10) * 0.13 + u.pulse * 0.04
++            + u.kickPulse * 0.028 * (u.intensityMode == 2.0 ? 1.2 : 1.0)) * 0.84 + 0.5;
+         float3 color;
+         if (u.blend >= 0.999) color = artworkComposition(current, lensUV, uv, u);
+         else if (u.blend <= 0.001) color = artworkComposition(previous, lensUV, uv, u);
+@@ -421,6 +559,11 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
+         color = clamp(luminance + (color - luminance) * 1.65, 0.0, 1.0);
+         // The system appearance controls brightness, keeping the cover's hue.
+         color *= mix(0.98, 0.73, u.darkness);
++        // Beat pulse: richer colour on kicks; on the lyrics page brightness stays
++        // essentially flat (only colour/shape shifts) so words never flash.
++        float baseLuma = dot(color, float3(0.299, 0.587, 0.114));
++        color = clamp(baseLuma + (color - baseLuma) * (1.0 + u.kickPulse * 0.28 + u.snarePulse * 0.08), 0.0, 1.0);
++        color += color * (u.kickPulse * (1.0 - 0.92 * u.lyricsFocus) * 0.14);
+         // Compress near-white covers to leave room for the white player chrome.
+         float peak = max(color.r, max(color.g, color.b));
+         float brightness = dot(color, float3(0.299, 0.587, 0.114));
+@@ -429,6 +572,8 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
+         float highlight = mix(peak, brightness, colorAllowance);
+         float ceiling = mix(0.80, 0.68, u.darkness) - u.contrast * 0.10;
+         color *= min(1.0, ceiling / max(highlight, 0.001));
++        // Groove brightness lift rides the ring only; everywhere else zero.
++        color *= 1.0 + rippleRing * 0.09;
+         float lightBottomShade = smoothstep(0.55, 1.0, v.uv.y) * 0.05;
+         float darkBottomShade = smoothstep(0.15, 1.0, v.uv.y) * 0.14;
+         float bottomShade = mix(lightBottomShade, darkBottomShade, u.darkness);
+@@ -578,6 +723,8 @@ final class FluidBackgroundNativeView: PlatformView {
+     private var running = false
+     private var needsFrame = false
+     private var reducedMotion = false
++    private var intensity: BackgroundMotionIntensity = .soft
++    private var lyricsFocused = false
+     private var motion = FluidBackgroundMotion()
+     private var bandScratch = [Double](repeating: 0, count: FluidBackgroundMotion.bandCount)
+     private var artworkID: ObjectIdentifier?
+@@ -657,7 +804,15 @@ final class FluidBackgroundNativeView: PlatformView {
+     #endif
+ 
+     func update(artwork: PlatformImage?, artworkKey: String? = nil, colors: ArtworkColors, running: Bool,
+-                dark: Bool, increasedContrast: Bool, reduceMotion: Bool) {
++                dark: Bool, increasedContrast: Bool, reduceMotion: Bool,
++                intensity: BackgroundMotionIntensity = .soft, lyricsFocused: Bool = false) {
++        if self.intensity != intensity {
++            self.intensity = intensity
++            // Recreate display link so frame rate preference (30 vs 60 fps) applies.
++            link?.invalidate()
++            link = nil
++        }
++        self.lyricsFocused = lyricsFocused
+         let redraw = self.running != running || self.increasedContrast != increasedContrast
+             || self.reducedMotion != reduceMotion || (reduceMotion && targetDark != (dark ? 1 : 0))
+         self.running = running
+@@ -753,10 +908,18 @@ final class FluidBackgroundNativeView: PlatformView {
+         guard link == nil else { return }
+         #if os(macOS)
+         let display = displayLink(target: target, selector: #selector(FluidBackgroundLinkTarget.step(_:)))
+-        display.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
++        if intensity == .soft {
++            display.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
++        } else {
++            display.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
++        }
+         #else
+         let display = CADisplayLink(target: target, selector: #selector(FluidBackgroundLinkTarget.step(_:)))
+-        display.preferredFramesPerSecond = 30
++        if intensity == .soft {
++            display.preferredFramesPerSecond = 30
++        } else {
++            display.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
++        }
+         #endif
+         display.add(to: .main, forMode: .common)
+         link = display
+@@ -766,20 +929,26 @@ final class FluidBackgroundNativeView: PlatformView {
+         FrameMeter.record("动态背景", link: display)
+         let now = CACurrentMediaTime()
+         guard let lastTime else { self.lastTime = now; return }
+-        guard now - lastTime >= 1.0 / 32 else { return }
++        let intervalFloor = intensity == .soft ? 1.0 / 32 : 1.0 / 62
++        guard now - lastTime >= intervalFloor else { return }
+         let delta = min(now - lastTime, 0.1)
+         self.lastTime = now
+         dark += (targetDark - dark) * Float(1 - exp(-delta / 0.25))
+         let spectrum = AudioSpectrum.shared
+         let live = running && spectrum.tapState == .tapped && spectrum.isLive
+         let onsets = spectrum.takeOnsets()
++        let bgBeats = intensity == .soft ? SpectrumOnsetMailbox.Peaks() : spectrum.takeBackgroundBeats()
+         // Fixed-size scratch: this runs every frame on the main thread.
+         for i in 0..<FluidBackgroundMotion.bandCount {
+             bandScratch[i] = live ? Double(spectrum.backgroundLevel(at: i)) : 0
+         }
+         // Paused: the spots settle down instead of snapping off, and the flow holds still.
+         motion.advance(delta: delta, levels: bandScratch, bassOnset: live ? Double(onsets.bass) : 0,
+-                       melodyOnset: live ? Double(onsets.melody) : 0, flowing: running)
++                       melodyOnset: live ? Double(onsets.melody) : 0, flowing: running,
++                       intensity: intensity,
++                       kickOnset: live ? Double(bgBeats.bass) : 0,
++                       snareOnset: live ? Double(bgBeats.melody) : 0,
++                       lyricsFocused: lyricsFocused)
+         drawFrame()
+         updateLink()
+     }
+@@ -795,7 +964,13 @@ final class FluidBackgroundNativeView: PlatformView {
+             time: Float(motion.time), darkness: dark, blend: Float(blend * blend * (3 - 2 * blend)),
+             contrast: increasedContrast ? 1 : 0, energy: Float(motion.energy),
+             bands: motion.bands.map(Float.init), pulse: Float(motion.pulse),
+-            melodyPulse: Float(motion.melodyPulse), melody: Float(motion.melody), detail: Float(motion.detail))
++            melodyPulse: Float(motion.melodyPulse), melody: Float(motion.melody), detail: Float(motion.detail),
++            kickPulse: intensity == .soft ? 0 : Float(motion.kickLevel),
++            snarePulse: intensity == .soft ? 0 : Float(motion.snareLevel),
++            intensityMode: intensity.shaderMode,
++            lyricsFocus: lyricsFocused ? 1 : 0,
++            ripple: intensity == .strong ? Float(motion.ripple) : 0,
++            ripplePhase: intensity == .strong ? Float(motion.rippleAge) : 0)
+         let previous = previous
+         // CAMetalLayer must be visible before nextDrawable, but no Metal wait
+         // or command encoding is allowed to hold up the entrance/exit animation.
+diff --git a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift b/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
+index d8da241..de8ee5b 100644
+--- a/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
++++ b/Sources/Coda/Features/Player/NowPlayingMotionCover.swift
+@@ -1,6 +1,8 @@
+ #if os(iOS)
+ import AVFoundation
++import QuartzCore
+ import SwiftUI
++import UIKit
+ 
+ /// A motion cover on disk and the colour the page continues in below it.
+ struct MotionCover: Equatable {
+@@ -33,100 +35,336 @@ struct MotionCover: Equatable {
+     }
+ }
+ 
+-/// The motion cover of the song that is playing: nil until it is matched and
+-/// saved, so the page starts with the still cover.
++/// Drives the motion-cover handoff (plan C) through the pure reducer. The view
++/// reads `displayed` / `incoming` / `dissolving`; the still cover and the fluid
++/// background read `screenHasMotion` (is there motion on screen), never a
++/// per-track readiness, so a held old video keeps the page immersive.
+ @MainActor
+ final class MotionCoverModel: ObservableObject {
+-    @Published private(set) var cover: MotionCover?
+-    @Published private var isReady = false
+-    private var album: AlbumRef?
+-    private let store: MotionCoverStore
++    @Published private(set) var displayed: MotionCover?
++    @Published private(set) var incoming: MotionCover?
++    @Published private(set) var incomingReady = false
++    @Published private(set) var dissolving = false
++    @Published private(set) var screenHasMotion = false
+ 
+-    init() { store = .shared }
++    private var state = MotionHandoffReducer.State()
++    private var covers: [URL: MotionCover] = [:]
++    private var lookupTask: Task<Void, Never>?
++    private var holdTask: Task<Void, Never>?
++    private var firstFrameTask: Task<Void, Never>?
++    private var prefetchTask: Task<Void, Never>?
++    private var prefetchInFlight: Set<Int> = []
++    private var currentTrack: Track?
+ 
+-    /// Runs inside the view's task; a track change cancels the wait, not the
+-    /// lookup itself.
++    /// Runs inside the view's task. A track change cancels the wait, not the
++    /// shared lookup/download (those finish into the disk cache regardless).
+     func load(_ track: Track?) async {
+-        guard let track else { album = nil; return show(nil) }
+-        let saved = store.cached(for: track)
+-        album = track.album
+-        // The next song of the album keeps the video running.
+-        if let saved, saved == cover?.url { return objectWillChange.send() }
+-        show(nil)
+-        if saved == nil {
+-            // Skipping through songs should not search for each of them.
+-            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
++        currentTrack = track
++        guard let track else {
++            apply(.select(trackID: nil, cachedURL: nil, prefetchInFlight: false))
++            return
+         }
+-        guard let url = await store.video(for: track), !Task.isCancelled else { return }
+-        let loaded = await MotionCover.load(url)
++        let cached = await MotionBackgroundResolverV2.cached(for: track)
+         guard !Task.isCancelled else { return }
+-        show(loaded)
++        apply(.select(trackID: track.id, cachedURL: cached,
++                      prefetchInFlight: prefetchInFlight.contains(track.id)))
+     }
+ 
+-    /// Whether the video can stand in for this song's cover right now; false
+-    /// for the moment between a track change and the lookup it starts.
+-    func isReady(for track: Track?) -> Bool {
+-        isReady && cover != nil && album != nil && album == track?.album
++    /// The player page closed: keep the current cover in place but drop any
++    /// pending incoming so it cannot swap in behind the user.
++    func handleClosed() {
++        prefetchTask?.cancel()
++        apply(.closed)
+     }
+ 
+-    func markReady(_ cover: MotionCover) {
+-        if self.cover == cover { isReady = true }
++    /// C3: warm the next song's video while the player page is foreground, on a
++    /// free unmetered network and a device not saving power. A failed prefetch
++    /// never writes the 2-minute negative cache (isPrefetch), so the real play
++    /// attempt right after is not suppressed.
++    func prefetchNext(_ track: Track?, enabled: Bool, presented: Bool) {
++        guard enabled, presented, let track, track.id != state.currentTrackID,
++              !prefetchInFlight.contains(track.id),
++              QueuePrefetcher.permits(network: DownloadManager.shared.network,
++                                      lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) else { return }
++        prefetchInFlight.insert(track.id)
++        prefetchTask?.cancel()
++        prefetchTask = Task { [weak self] in
++            defer { Task { @MainActor in self?.prefetchInFlight.remove(track.id) } }
++            _ = await MotionBackgroundResolverV2.video(for: track, isPrefetch: true)
++        }
+     }
+ 
+-    private func show(_ cover: MotionCover?) {
+-        guard self.cover != cover else { return }
+-        isReady = false
+-        self.cover = cover
++    func markFirstFrame(_ url: URL) { apply(.firstFrame(url: url)) }
++    func dissolveFinished() { apply(.dissolveFinished) }
++
++    // MARK: - Reducer plumbing
++
++    private func apply(_ event: MotionHandoffReducer.Event) {
++        let effects = MotionHandoffReducer.reduce(&state, event)
++        publish()
++        for effect in effects { run(effect) }
+     }
+-}
+ 
+-/// Motion artwork across the top of the page, dissolving into its own colour
+-/// behind the song title and the controls.
+-struct NowPlayingMotionCover: View {
+-    let cover: MotionCover
+-    let playing: Bool
+-    let onReady: () -> Void
+-
+-    var body: some View {
+-        GeometryReader { geometry in
+-            let width = geometry.size.width
+-            // Apple's phone cut is 3:4; a square video is cropped to it.
+-            let height = min(width * 4 / 3, geometry.size.height)
+-            ZStack(alignment: .top) {
+-                cover.base
+-                LoopingVideo(url: cover.url, playing: playing, onReady: onReady)
+-                    .frame(width: width, height: height)
+-                    .mask {
+-                        LinearGradient(stops: [.init(color: .black, location: 0.58),
+-                                               .init(color: .black.opacity(0.82), location: 0.70),
+-                                               .init(color: .black.opacity(0.28), location: 0.85),
+-                                               .init(color: .clear, location: 0.97)],
+-                                       startPoint: .top, endPoint: .bottom)
+-                    }
+-                // Status bar and grabber stay visible on a bright video.
+-                LinearGradient(colors: [.black.opacity(0.28), .clear], startPoint: .top, endPoint: .bottom)
+-                    .frame(height: 110)
++    private func publish() {
++        displayed = state.displayedURL.flatMap { covers[$0] }
++        incoming = state.incomingURL.flatMap { covers[$0] }
++        incomingReady = state.incomingReady
++        dissolving = state.phase == .dissolving
++        screenHasMotion = state.screenHasMotion
++    }
++
++    private func run(_ effect: MotionHandoffReducer.Effect) {
++        switch effect {
++        case let .lookup(trackID):
++            startLookup(trackID: trackID)
++        case let .startHold(seconds):
++            holdTask?.cancel()
++            holdTask = Task { [weak self] in
++                try? await Task.sleep(for: .seconds(seconds))
++                guard !Task.isCancelled else { return }
++                self?.apply(.holdExpired)
++            }
++        case .cancelHold:
++            holdTask?.cancel(); holdTask = nil
++        case let .startFirstFrameTimeout(seconds):
++            firstFrameTask?.cancel()
++            firstFrameTask = Task { [weak self] in
++                try? await Task.sleep(for: .seconds(seconds))
++                guard !Task.isCancelled else { return }
++                self?.apply(.firstFrameTimeout)
++            }
++        case .cancelFirstFrameTimeout:
++            firstFrameTask?.cancel(); firstFrameTask = nil
++        case .beginDissolve:
++            break // the container view runs the CA animation and calls back
++        case .promoteIncoming, .clearIncoming:
++            break
++        case .stopAll:
++            lookupTask?.cancel(); holdTask?.cancel(); firstFrameTask?.cancel()
++        }
++    }
++
++    private func startLookup(trackID: Int) {
++        lookupTask?.cancel()
++        guard let track = currentTrack, track.id == trackID else { return }
++        lookupTask = Task { [weak self] in
++            // Skipping through songs should not search for each of them.
++            if await MotionBackgroundResolverV2.cached(for: track) == nil {
++                do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+             }
++            guard !Task.isCancelled else { return }
++            guard let url = await MotionBackgroundResolverV2.video(for: track) else { return }
++            guard let cover = await MotionCover.load(url), !Task.isCancelled else { return }
++            self?.covers[url] = cover
++            self?.apply(.resolved(trackID: trackID, url: url))
+         }
+-        .ignoresSafeArea()
+-        .allowsHitTesting(false)
+-        .accessibilityHidden(true)
+     }
+ }
+ 
+-private struct LoopingVideo: UIViewRepresentable {
+-    let url: URL
++/// The motion artwork as ONE UIViewRepresentable with an internal layer stack:
++/// a base colour layer, a video container (the bottom melt mask hangs on the
++/// container, applied once), and a top scrim. The old video layer keeps opacity
++/// 1 while the new one fades 0→1 on top, so the composite never dips through the
++/// background mid-dissolve. Keeping both videos in one stable view identity
++/// avoids the SwiftUI conditional-branch rebuild that would black-flash and
++/// restart the player. Plan C and D differ only in the dissolve duration.
++struct NowPlayingMotionCover: UIViewRepresentable {
++    let displayed: MotionCover?
++    let incoming: MotionCover?
++    let incomingReady: Bool
++    let dissolving: Bool
+     let playing: Bool
+-    let onReady: () -> Void
++    let onFirstFrame: (URL) -> Void
++    let onDissolveComplete: () -> Void
++    /// Default false preserves the Now Playing full-bleed layout and melt 1:1.
++    /// True fills a square container with no video mask or opaque base layer so
++    /// the caller's static cover and background show through during handoff.
++    var squareCoverMode = false
++
++    func makeUIView(context: Context) -> MotionCoverContainerView {
++        let view = MotionCoverContainerView()
++        view.squareCoverMode = squareCoverMode
++        view.onFirstFrame = onFirstFrame
++        view.onDissolveComplete = onDissolveComplete
++        return view
++    }
++
++    func updateUIView(_ view: MotionCoverContainerView, context: Context) {
++        view.squareCoverMode = squareCoverMode
++        view.onFirstFrame = onFirstFrame
++        view.onDissolveComplete = onDissolveComplete
++        view.sync(displayed: displayed, incoming: incoming, incomingReady: incomingReady,
++                  dissolving: dissolving, playing: playing)
++    }
++
++    static func dismantleUIView(_ view: MotionCoverContainerView, coordinator: ()) { view.teardown() }
++}
++
++/// Base colour + masked video container + top scrim, with two video slots whose
++/// layers cross-fade. Visual constants are ported 1:1 from the accepted V2 look.
++final class MotionCoverContainerView: UIView {
++    var onFirstFrame: (URL) -> Void = { _ in }
++    var onDissolveComplete: () -> Void = {}
++
++    private let baseLayer = CALayer()
++    private let videoContainer = UIView()
++    private let maskLayer = CAGradientLayer()
++    private let scrimLayer = CAGradientLayer()
++    private var currentSlot: LoopingVideoView?
++    private var pendingSlot: LoopingVideoView?
++    private var currentURL: URL?
++    private var pendingURL: URL?
++    private var isDissolving = false
++    private var lastPlaying = false
++    var squareCoverMode = false
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        isUserInteractionEnabled = false
++        insetsLayoutMarginsFromSafeArea = false
++        layer.addSublayer(baseLayer)
++        videoContainer.isUserInteractionEnabled = false
++        videoContainer.insetsLayoutMarginsFromSafeArea = false
++        addSubview(videoContainer)
++        // The bottom melt: opaque through 58%, gone by 97% (V2 stops).
++        maskLayer.colors = [UIColor.black.cgColor, UIColor.black.withAlphaComponent(0.82).cgColor,
++                            UIColor.black.withAlphaComponent(0.28).cgColor, UIColor.clear.cgColor]
++        maskLayer.locations = [0.58, 0.70, 0.85, 0.97]
++        maskLayer.startPoint = CGPoint(x: 0.5, y: 0)
++        maskLayer.endPoint = CGPoint(x: 0.5, y: 1)
++        videoContainer.layer.mask = maskLayer
++        // Status bar and grabber stay visible on a bright video (V2 top scrim).
++        scrimLayer.colors = [UIColor.black.withAlphaComponent(0.28).cgColor, UIColor.clear.cgColor]
++        scrimLayer.locations = [0, 1]
++        scrimLayer.startPoint = CGPoint(x: 0.5, y: 0)
++        scrimLayer.endPoint = CGPoint(x: 0.5, y: 1)
++        layer.addSublayer(scrimLayer)
++    }
++
++    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        let width = bounds.width
++        let height = squareCoverMode ? bounds.height : min(width * 4 / 3, bounds.height)
++        baseLayer.frame = bounds
++        videoContainer.frame = CGRect(x: 0, y: 0, width: width, height: height)
++        maskLayer.frame = videoContainer.bounds
++        scrimLayer.frame = CGRect(x: 0, y: 0, width: width, height: 110)
++        currentSlot?.frame = videoContainer.bounds
++        pendingSlot?.frame = videoContainer.bounds
++    }
++
++    func sync(displayed: MotionCover?, incoming: MotionCover?, incomingReady: Bool,
++              dissolving: Bool, playing: Bool) {
++        lastPlaying = playing
++        videoContainer.layer.mask = squareCoverMode ? nil : maskLayer
++        baseLayer.isHidden = squareCoverMode
++        scrimLayer.isHidden = squareCoverMode
++        let base = displayed ?? incoming
++        if !squareCoverMode {
++            baseLayer.backgroundColor = (base?.base ?? .black).uiColor.cgColor
++        }
++
++        let desiredCurrent = displayed?.url
++        let desiredPending = (incoming?.url != desiredCurrent) ? incoming?.url : nil
++
++        // Promote: the pending slot became the displayed one after a dissolve.
++        if let desiredCurrent, pendingURL == desiredCurrent, let slot = pendingSlot {
++            currentSlot?.removeFromSuperview()
++            currentSlot = slot
++            currentURL = desiredCurrent
++            pendingSlot = nil
++            pendingURL = nil
++            slot.layer.opacity = 1
++            slot.layer.removeAllAnimations()
++            isDissolving = false
++        }
++
++        // Reconcile the current slot.
++        if let desiredCurrent {
++            if currentURL != desiredCurrent {
++                currentSlot?.removeFromSuperview()
++                let slot = makeSlot(url: desiredCurrent)
++                slot.layer.opacity = 1
++                videoContainer.addSubview(slot)
++                slot.frame = videoContainer.bounds
++                currentSlot = slot
++                currentURL = desiredCurrent
++            }
++        } else if let slot = currentSlot {
++            slot.removeFromSuperview()
++            currentSlot = nil
++            currentURL = nil
++        }
++
++        // Reconcile the pending slot.
++        if let desiredPending {
++            if pendingURL != desiredPending {
++                pendingSlot?.removeFromSuperview()
++                let slot = makeSlot(url: desiredPending)
++                slot.layer.opacity = 0
++                videoContainer.addSubview(slot)
++                slot.frame = videoContainer.bounds
++                pendingSlot = slot
++                pendingURL = desiredPending
++            }
++        } else if let slot = pendingSlot {
++            slot.layer.removeAllAnimations()
++            slot.removeFromSuperview()
++            pendingSlot = nil
++            pendingURL = nil
++            isDissolving = false
++        }
++
++        // Playback: the current slot follows the page; the pending slot plays
++        // muted to decode its first frame even while the lyrics page hides it.
++        currentSlot?.playing = playing
++        if let pendingSlot {
++            pendingSlot.playing = !incomingReady || dissolving
++        }
+ 
+-    func makeUIView(context: Context) -> LoopingVideoView { LoopingVideoView(url: url) }
++        // Dissolve: old layer keeps opacity 1 and pauses; new layer fades 0→1.
++        if dissolving, incomingReady, let pendingSlot, !isDissolving {
++            isDissolving = true
++            currentSlot?.playing = false
++            let fade = CABasicAnimation(keyPath: "opacity")
++            fade.fromValue = 0
++            fade.toValue = 1
++            fade.duration = MotionHandoffReducer.dissolveSeconds
++            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
++            fade.fillMode = .forwards
++            fade.isRemovedOnCompletion = false
++            CATransaction.begin()
++            CATransaction.setCompletionBlock { [weak self] in
++                self?.isDissolving = false
++                self?.onDissolveComplete()
++            }
++            pendingSlot.layer.opacity = 1
++            pendingSlot.layer.add(fade, forKey: "handoff.fade")
++            CATransaction.commit()
++        }
++    }
+ 
+-    func updateUIView(_ view: LoopingVideoView, context: Context) {
+-        view.onReady = onReady
+-        view.playing = playing
++    private func makeSlot(url: URL) -> LoopingVideoView {
++        let slot = LoopingVideoView(url: url)
++        slot.onReady = { [weak self] in self?.onFirstFrame(url) }
++        return slot
+     }
+ 
+-    static func dismantleUIView(_ view: LoopingVideoView, coordinator: ()) { view.stop() }
++    func teardown() {
++        currentSlot?.stop()
++        pendingSlot?.stop()
++        currentSlot?.removeFromSuperview()
++        pendingSlot?.removeFromSuperview()
++        currentSlot = nil
++        pendingSlot = nil
++    }
++}
++
++private extension Color {
++    /// The container works in UIKit; resolve the SwiftUI base colour once.
++    var uiColor: UIColor { UIColor(self) }
+ }
+ 
+ /// A silent looping video that keeps out of the app's own playback: no sound,
+@@ -176,4 +414,4 @@ final class LoopingVideoView: UIView {
+         (layer as? AVPlayerLayer)?.player = nil
+     }
+ }
+-#endif
++#endif
+\ No newline at end of file
+diff --git a/Sources/Coda/Features/Player/NowPlayingView.swift b/Sources/Coda/Features/Player/NowPlayingView.swift
+index d43c2aa..7622b09 100644
+--- a/Sources/Coda/Features/Player/NowPlayingView.swift
++++ b/Sources/Coda/Features/Player/NowPlayingView.swift
+@@ -140,9 +140,12 @@ struct NowPlayingView: View {
+         .task(id: MotionCoverRequest(trackID: player.currentTrack?.id, enabled: motionCoverEnabled,
+                                      presented: player.showNowPlaying)) {
+             // Browsing never triggers a lookup, and the cover stays in place
+-            // while the closing page animates away.
+-            guard player.showNowPlaying else { return }
++            // while the closing page animates away. Closing explicitly drops a
++            // pending incoming so it cannot swap in behind the user.
++            guard player.showNowPlaying else { motionCover.handleClosed(); return }
+             await motionCover.load(motionCoverEnabled ? player.currentTrack : nil)
++            motionCover.prefetchNext(player.upcomingTracks.first, enabled: motionCoverEnabled,
++                                     presented: player.showNowPlaying)
+         }
+         #endif
+         .onChange(of: player.currentTrack?.id) { _ in
+@@ -214,22 +217,32 @@ struct NowPlayingView: View {
+         #endif
+         // The flowing background rests while the motion cover hides it.
+         return NowPlayingFluidBackground(artwork: artworkImage, artworkKey: player.currentTrack?.album.picUrl,
+-                                         colors: colors, playing: player.isPlaying && !immersive)
++                                         colors: colors, playing: player.isPlaying && !immersive,
++                                         lyricsFocused: showsSingleColumnLyrics)
+             .environment(\.colorScheme, backgroundColorScheme)
+             #if os(iOS)
+             .overlay {
+-                if let cover = motionCover.cover, usesPortraitLayout(size: size) {
++                if usesPortraitLayout(size: size) {
++                    // One stable view identity across track changes: the handoff
++                    // (old layer kept at 1, new fading in on top) happens inside
++                    // the container, so no conditional-branch rebuild black-flash.
+                     // Mounted but paused behind the lyrics, so returning to the
+                     // artwork shows a frame at once.
+-                    NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
+-                                          onReady: { motionCover.markReady(cover) })
++                    NowPlayingMotionCover(displayed: motionCover.displayed,
++                                          incoming: motionCover.incoming,
++                                          incomingReady: motionCover.incomingReady,
++                                          dissolving: motionCover.dissolving,
++                                          playing: immersive && player.isPlaying && player.showNowPlaying,
++                                          onFirstFrame: { motionCover.markFirstFrame($0) },
++                                          onDissolveComplete: { motionCover.dissolveFinished() })
+                         .opacity(immersive ? 1 : 0)
+                         .animation(.easeInOut(duration: 0.45), value: immersive)
+-                        .id(cover.url)
+-                        .transition(.opacity)
++                        // Full-bleed: video reaches status bar and bottom edge.
++                        .ignoresSafeArea()
++                        .allowsHitTesting(false)
++                        .accessibilityHidden(true)
+                 }
+             }
+-            .animation(.easeInOut(duration: 0.45), value: motionCover.cover)
+             #endif
+     }
+ 
+@@ -244,10 +257,11 @@ struct NowPlayingView: View {
+         UIDevice.current.userInterfaceIdiom == .phone && settings.motionCoverEnabled && !reducePlayerMotion
+     }
+ 
+-    /// The artwork page is filled by the motion cover. Until its first frame
+-    /// is ready the still cover stays.
++    /// The artwork page is filled by the motion cover whenever there is motion
++    /// on screen — including a held old video during a handoff — not a per-track
++    /// readiness, so the page never flips back to the still cover mid-transition.
+     private func showsMotionCover(size: CGSize) -> Bool {
+-        motionCover.isReady(for: player.currentTrack) && portraitShowsArtwork && usesPortraitLayout(size: size)
++        motionCover.screenHasMotion && portraitShowsArtwork && usesPortraitLayout(size: size)
+     }
+ 
+     private var currentArtworkURL: URL? {
+@@ -640,7 +654,7 @@ struct NowPlayingView: View {
+             let frame = expanded ? portraitArtworkPageFrame : CGRect(x: headerLeading, y: 0, width: 72, height: 72)
+             let pausedInset = expanded && !player.isPlaying ? frame.width * (1 - 0.74) / 2 : 0
+             let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
+-            let motionReady = motionCover.isReady(for: player.currentTrack)
++            let motionReady = motionCover.screenHasMotion
+             NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying)
+                 .frame(width: displayedFrame.width, height: displayedFrame.height)
+                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
+@@ -650,7 +664,7 @@ struct NowPlayingView: View {
+                 // The motion cover takes over the page; the still cover comes
+                 // back as it travels to the lyrics header.
+                 .opacity(expanded && motionReady ? 0 : 1)
+-                .animation(.easeInOut(duration: 0.35), value: expanded && motionReady)
++                .animation(.easeInOut(duration: 0.45), value: expanded && motionReady)
+                 .allowsHitTesting(false)
+                 .accessibilityHidden(true)
+         }
+@@ -1393,11 +1407,13 @@ struct LyricMainText: View {
+     let weight: Font.Weight
+     let verbatim: Bool
+     var inactiveOpacity: Double = 0.45
++    @State private var measuredTextWidth: CGFloat = 0
+ 
+     var body: some View {
+         let words = line.words ?? []
+         let wordTimed = verbatim && !words.isEmpty
+         let karaoke = isActive && wordTimed
++        let spacingRatio = LyricBalancedLayout.lineSpacingRatio
+         // The same static Core Text typesetting owns row geometry in both
+         // modes: SwiftUI's Text may wrap elsewhere, so the line would rewrap
+         // when it activates. The resting ink also keeps one color; brightening
+@@ -1405,12 +1421,25 @@ struct LyricMainText: View {
+         LyricText(
+             line: line, size: size, weight: weight,
+             color: .white.opacity(isActive && !wordTimed ? 1 : (verbatim ? min(inactiveOpacity, 0.25) : inactiveOpacity)),
+-            coreTextLayout: wordTimed
++            coreTextLayout: true,
++            balancedWidth: measuredTextWidth > 0 ? measuredTextWidth : nil,
++            lineSpacingRatio: spacingRatio
+         )
++        // iOS 16-safe width measurement (onGeometryChange is iOS 18+).
++        .background(GeometryReader { proxy in
++            Color.clear.preference(key: LyricRowWidthKey.self, value: proxy.size.width)
++        })
++        .onPreferenceChange(LyricRowWidthKey.self) { newWidth in
++            if newWidth.isFinite, abs(newWidth - measuredTextWidth) > 0.5 {
++                measuredTextWidth = newWidth
++            }
++        }
+         .opacity(karaoke ? 0 : 1)
+         .overlay(alignment: .topLeading) {
+             if karaoke {
+-                ActiveKaraokeLyricText(line: line, words: words, size: size, weight: weight)
++                ActiveKaraokeLyricText(line: line, words: words, size: size, weight: weight,
++                                       balancedWidth: measuredTextWidth > 0 ? measuredTextWidth : nil,
++                                       lineSpacingRatio: spacingRatio)
+                     .allowsHitTesting(false)
+                     .accessibilityHidden(true)
+             }
+@@ -1443,6 +1472,8 @@ private struct ActiveKaraokeLyricText: View {
+     let words: [LyricWord]
+     let size: CGFloat
+     let weight: Font.Weight
++    var balancedWidth: CGFloat? = nil
++    var lineSpacingRatio: CGFloat = 0
+     @EnvironmentObject private var player: PlayerService
+     @ObservedObject private var cursor = PlayerService.shared.lyricsCursor
+     @ObservedObject private var windowVisibility = MainWindowVisibility.shared
+@@ -1468,12 +1499,22 @@ private struct ActiveKaraokeLyricText: View {
+         KaraokeLyricLine(
+             line: line, words: words, size: size, weight: weight,
+             revision: cursor.seekRevision,
+-            playing: lyricsPresented && player.isPlaying && windowVisibility.isVisible && allowsAnimation
++            playing: lyricsPresented && player.isPlaying && windowVisibility.isVisible && allowsAnimation,
++            balancedWidth: balancedWidth,
++            lineSpacingRatio: lineSpacingRatio
+         )
+         .padding(-8) // Native drawing reserves room for glow and lifted ascenders.
+     }
+ }
+ 
++/// Row width for balanced Core Text typesetting; preference keeps iOS 16.
++private struct LyricRowWidthKey: PreferenceKey {
++    static var defaultValue: CGFloat = 0
++    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
++        value = max(value, nextValue())
++    }
++}
++
+ // MARK: - Track info row
+ 
+ private struct NowPlayingTrackInfoRow: View {
+diff --git a/ThirdPartyNotices/AMLL.md b/ThirdPartyNotices/AMLL.md
+new file mode 100644
+index 0000000..8ed7f7b
+--- /dev/null
++++ b/ThirdPartyNotices/AMLL.md
+@@ -0,0 +1,22 @@
++# AMLL interlude dots and balanced lyric rows
++
++Source: https://github.com/amll-dev/applemusic-like-lyrics
++Commit: `c8766ba32e3dff71ced05764d50afae48ba35417`
++Copyright: AMLL contributors. AGPL-3.0; see the upstream `LICENSE`.
++
++## Interlude dots
++
++`Sources/Coda/Features/Player/LyricInterludeDots.swift` adapts
++`packages/core/src/lyric-player/base/interlude-dots.ts` (AGPL-3.0): the timing constants (0.5 s hold, 0.18 s fade, 0.75 s dot fade with 0.08 s stagger, 4 s breathing cycle with a 3 s fallback, 0.75 s + 0.25 s exit), the breathing curve, the five cubic-bezier easings and the dot sizes (0.3 em across, 0.18 em apart, 0.4…1.25 scale, 0.2…0.9 opacity) are the same.
++
++The rule that an interlude needs a gap of at least 7 s, starting at the latest end of any earlier line and ending at the start of the next line, follows `packages/core/src/lyric-player/base/timeline.ts`.
++
++Adaptations: the pose is computed as a function of playback time instead of being advanced per frame; the dots are drawn by a native view over the row of the line that follows the gap, whose text is hidden while they last, instead of being inserted as a line of their own; the display link reports the stage changes to the row. macOS (`NSView`) and iOS (`UIView` + `CADisplayLink`) ports share the same performance math.
++
++## Balanced rows
++
++`RubyAttributedString.balancedWidth` in `Sources/Coda/DesignSystem/RubyText.swift` follows the rule of `packages/core/src/utils/line-balancer.ts` (a wrapped lyric line is split into rows of even width), implemented as the narrowest frame width that keeps the row count.
++
++## Lyric typography
++
++The sub-line size ratio and the opacity of inactive lines were chosen with AMLL's defaults (`0.5em` sub-line at 0.3 opacity, background vocal at 0.7em) and MelismaKit's as a reference; see [MelismaKit.md](MelismaKit.md). No typography code is taken from either.
+diff --git a/ThirdPartyNotices/MelismaKit.md b/ThirdPartyNotices/MelismaKit.md
+new file mode 100644
+index 0000000..fa60455
+--- /dev/null
++++ b/ThirdPartyNotices/MelismaKit.md
+@@ -0,0 +1,7 @@
++# MelismaKit
++
++Source: https://github.com/kmgcc/melismakit
++
++Visual reference only; no code or asset from this repository is used.
++
++The Mac lyric column's non-current line opacity (0.36), sub-line size (0.55 × the lyric size) and balanced wrapping on wide viewports were chosen with its defaults in mind (`LyricsPalette.mainInactive` alpha 0.36, `Typography.secondaryFontSize` 0.55 ×, `LyricsLineWrapping.automatic` balancing above 500 pt), next to AMLL's; see [AMLL.md](AMLL.md).
+diff --git a/ThirdPartyNotices/README.md b/ThirdPartyNotices/README.md
+index dbaf931..b8048a8 100644
+--- a/ThirdPartyNotices/README.md
++++ b/ThirdPartyNotices/README.md
+@@ -24,6 +24,8 @@
+ | [Mintcolour/bodian-music-api](https://github.com/Mintcolour/bodian-music-api)（提取自 [chthollyphile/folia-major](https://github.com/chthollyphile/folia-major)） | 0.1.2 | AGPL-3.0 | `Core/Decryption/LyricDecryption.swift`（`lrcx` 逐字时间还原） | [Bodian.md](Bodian.md) |
+ | [sodahub-org/sodam](https://github.com/sodahub-org/sodam) | `a378433` | 见上游 NOTICE | `Features/Home/QishuiModeIcons` 图标 | [Qishui-API.md](Qishui-API.md) |
+ | [lucide-icons/lucide](https://github.com/lucide-icons/lucide) | — | ISC | 播放器、歌词、收藏等按钮图标 | [Lucide.md](Lucide.md) |
++| [amll-dev/applemusic-like-lyrics](https://github.com/amll-dev/applemusic-like-lyrics) | `c8766ba` | AGPL-3.0 | `Features/Player/LyricInterludeDots.swift`（间奏三点）、`DesignSystem/RubyText.swift`（均衡断行） | [AMLL.md](AMLL.md) |
++| [kmgcc/melismakit](https://github.com/kmgcc/melismakit) | — | 视觉参考 | 非当前行透明度、副行字号、宽屏均衡断行（未复制源码） | [MelismaKit.md](MelismaKit.md) |
+ 
+ 插件系统沿用了 [chthollyphile/folia-major](https://github.com/chthollyphile/folia-major)（AGPL-3.0）Folium 2 音源模组的能力 id、成员名与数据形状（`Core/Plugins`、`PluginSDK`）。
+ 
