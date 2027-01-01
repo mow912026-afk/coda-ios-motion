@@ -1,0 +1,664 @@
+diff --git a/Sources/Coda/Features/Detail/AlbumAMHeader.swift b/Sources/Coda/Features/Detail/AlbumAMHeader.swift
+new file mode 100644
+index 0000000..5a85291
+--- /dev/null
++++ b/Sources/Coda/Features/Detail/AlbumAMHeader.swift
+@@ -0,0 +1,173 @@
++#if os(iOS)
++import SwiftUI
++import Foundation
++
++/// Build 14 (owner-approved AM iOS 26 language): full-bleed album header.
++/// The cover fills the entire content width edge-to-edge (no inset rounded
++/// square), cropped with a slight upward bias so the framing feels natural
++/// rather than perfectly centered. A bottom gradient fades the artwork into
++/// the page background; title / artist / metadata sit centered over that fade.
++/// Pure static for Build 14 pack 1; the dynamic AM motion cover lands in pack 2
++/// by swapping the still layer for a muted looping video, same geometry.
++struct AlbumAMHeader<Actions: View>: View {
++    let artworkURL: String?
++    let title: String
++    let subtitle: String
++    let avatarURL: String?
++    let metadataText: String
++    var artistID: Int? = nil
++    var isLoading = false
++    /// Build 14 playlist variant: small glass heart badge beside the title.
++    var showsHeartBadge = false
++    @ViewBuilder var actions: () -> Actions
++
++    @State private var layoutWidth: CGFloat = 0
++    @Environment(\.openDestination) private var openDestination
++
++    private var effectiveWidth: CGFloat { layoutWidth > 1 ? layoutWidth : 393 }
++
++    private var canOpenArtist: Bool {
++        guard !isLoading, let artistID, artistID != 0 else { return false }
++        return !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
++    }
++
++    var body: some View {
++        let w = effectiveWidth
++        let headerHeight = w * 1.08
++        return VStack(spacing: 0) {
++            ZStack(alignment: .bottom) {
++                coverArtwork(width: w, height: headerHeight)
++                LinearGradient(colors: [.black.opacity(0), .black.opacity(0.55), .black.opacity(0.88)],
++                               startPoint: .center, endPoint: .bottom)
++                    .frame(height: headerHeight * 0.5)
++                    .frame(maxWidth: .infinity, alignment: .bottom)
++                    .allowsHitTesting(false)
++                VStack(spacing: 0) {
++                    titleView
++                    artistBlock
++                        .padding(.top, w * 0.010)
++                    if !isLoading && !metadataText.isEmpty {
++                        Text(metadataText)
++                            .font(.system(size: 12))
++                            .foregroundStyle(.white.opacity(0.75))
++                            .lineLimit(1)
++                            .minimumScaleFactor(0.8)
++                            .padding(.top, 4)
++                    }
++                }
++                .padding(.horizontal, Theme.Spacing.phonePage)
++                .padding(.bottom, w * 0.030)
++            }
++            .frame(width: w, height: headerHeight)
++            .clipped()
++
++            actions()
++                .padding(.top, w * 0.020)
++                .padding(.horizontal, Theme.Spacing.phonePage)
++        }
++        .frame(maxWidth: .infinity, alignment: .center)
++        .background {
++            GeometryReader { geo in
++                Color.clear
++                    .preference(key: AlbumAMHeaderWidthKey.self, value: geo.size.width)
++            }
++        }
++        .onPreferenceChange(AlbumAMHeaderWidthKey.self) { newWidth in
++            if newWidth > 1, abs(newWidth - layoutWidth) > 0.5 {
++                layoutWidth = newWidth
++            }
++        }
++    }
++
++    private func coverArtwork(width: CGFloat, height: CGFloat) -> some View {
++        Group {
++            if isLoading {
++                Rectangle().fill(Color.white.opacity(0.10))
++            } else {
++                CachedAsyncImage(url: artworkURL?.resizedImageURL(1200), animated: false) {
++                    Rectangle().fill(Color.white.opacity(0.08))
++                }
++                .aspectRatio(contentMode: .fill)
++                .frame(width: width, height: height)
++                // Natural framing: bias the crop slightly up instead of a
++                // perfectly centered symmetric cut (owner note 2027-01-01).
++                .offset(y: -height * 0.03)
++                .clipped()
++            }
++        }
++        .frame(width: width, height: height)
++        .accessibilityHidden(true)
++    }
++
++    @ViewBuilder
++    private var titleView: some View {
++        if isLoading {
++            SkeletonView(cornerRadius: 4)
++                .frame(width: 120, height: 20)
++        } else {
++            HStack(spacing: 8) {
++                if showsHeartBadge {
++                    Image(systemName: "heart.fill")
++                        .font(.system(size: 11, weight: .bold))
++                        .foregroundStyle(.white)
++                        .frame(width: 24, height: 24)
++                        .compatGlass(in: Circle())
++                }
++                Text(title)
++                    .font(.system(size: 22, weight: .bold))
++                    .foregroundStyle(.white)
++                    .lineLimit(2)
++                    .minimumScaleFactor(0.85)
++                    .multilineTextAlignment(.center)
++                    .accessibilityAddTraits(.isHeader)
++                    .appMainTitle()
++            }
++        }
++    }
++
++    @ViewBuilder
++    private var artistBlock: some View {
++        if isLoading {
++            SkeletonView(cornerRadius: 4)
++                .frame(width: 110, height: 14)
++        } else if canOpenArtist, let artistID {
++            Button {
++                openDestination(.artist(artistID))
++            } label: {
++                artistLabel
++            }
++            .buttonStyle(.plain)
++            .accessibilityLabel("打开歌手：\(subtitle)")
++            .accessibilityIdentifier("albumHeaderArtist")
++        } else {
++            artistLabel
++        }
++    }
++
++    private var artistLabel: some View {
++        HStack(spacing: 6) {
++            if let avatarURL {
++                CachedAsyncImage(url: avatarURL.resizedImageURL(96), animated: false) {
++                    Circle().fill(Color.white.opacity(0.15))
++                }
++                .frame(width: 22, height: 22)
++                .clipShape(Circle())
++            }
++            Text(subtitle)
++                .font(.system(size: 16))
++                .foregroundStyle(.white.opacity(0.92))
++                .lineLimit(1)
++                .minimumScaleFactor(0.85)
++                .padding(.vertical, 2)
++        }
++        .contentShape(Rectangle())
++    }
++}
++
++private struct AlbumAMHeaderWidthKey: PreferenceKey {
++    static var defaultValue: CGFloat = 0
++    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
++        value = max(value, nextValue())
++    }
++}
++#endif
+\ No newline at end of file
+diff --git a/Sources/Coda/Features/Detail/AlbumDetailView.swift b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+index f5bdb7b..6dd7faf 100644
+--- a/Sources/Coda/Features/Detail/AlbumDetailView.swift
++++ b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+@@ -27,6 +27,7 @@ struct AlbumDetailView: View {
+     @Environment(\.replaceDestination) private var replaceDestination
+     #if os(iOS)
+     @Environment(\.appMainTitleHidden) private var appMainTitleHidden
++    @Environment(\.dismiss) private var dismiss
+     #endif
+ 
+     private var isCompact: Bool { phoneLayout.isEnabled }
+@@ -67,6 +68,37 @@ struct AlbumDetailView: View {
+             }
+         }
+         .toolbar {
++            #if os(iOS)
++            if phoneLayout.isEnabled, let album {
++                ToolbarItem(placement: .topBarLeading) {
++                    Button { dismiss() } label: {
++                        Image(systemName: "chevron.backward")
++                            .font(.system(size: 16, weight: .semibold))
++                            .compatGlassCircle(size: 40)
++                    }
++                    .buttonStyle(.plain)
++                    .accessibilityLabel("返回")
++                }
++                ToolbarItem(placement: .topBarTrailing) {
++                    HStack(spacing: 2) {
++                        if let shareURL = URL(string: "https://music.163.com/#/album?id=\(albumID)") {
++                            ShareLink(item: shareURL) {
++                                Image(systemName: "square.and.arrow.up")
++                                    .font(.system(size: 15, weight: .semibold))
++                                    .frame(width: 38, height: 38)
++                            }
++                        }
++                        Menu { albumMoreContent(album) } label: {
++                            Image(systemName: "ellipsis")
++                                .font(.system(size: 15, weight: .semibold))
++                                .frame(width: 38, height: 38)
++                        }
++                        .preparesPlatforms(of: page(album))
++                    }
++                    .compatGlass(in: Capsule())
++                }
++            }
++            #endif
+             if errorMessage != nil, downloads.network.connected, album != nil || savedCollectionID != nil {
+                 ToolbarItem(placement: .primaryAction) {
+                     Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
+                         .accessibilityLabel("重试")
+                         .help("重试")
+                 }
+             }
+         }
+@@ -91,6 +121,12 @@ struct AlbumDetailView: View {
+                 SongCollectionSplitPage {
+                     albumHeader(album)
+                 } content: {
++                    if phoneLayout.isEnabled && searchFocused {
++                        PlaylistSearchField(text: $filter, isFocused: $searchFocused)
++                            .frame(height: 52)
++                            .padding(.horizontal, 8)
++                            .padding(.top, Theme.Spacing.small)
++                    }
+                     if !tracks.isEmpty {
+                         if displayedTracks.isEmpty && !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                             EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
+@@ -145,6 +181,7 @@ struct AlbumDetailView: View {
+                                        flatBaseOverride: phoneLayout.isEnabled ? nil : phoneBaseStyle?.color,
+                                        flatBaseMotionVisible: false,
+                                        extendedPoster: phoneLayout.isEnabled)
++        .environment(\.amDetailRows, phoneLayout.isEnabled)
+         .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
+         #if os(iOS)
+         .onPreferenceChange(AlbumImmersiveBaseColorKey.self) { newValue in
+@@ -153,6 +190,7 @@ struct AlbumDetailView: View {
+             phoneBaseStyle = newValue
+         }
+         .navigationBarTitleDisplayMode(.inline)
++        .navigationBarBackButtonHidden(phoneLayout.isEnabled)
+         // Phone immersive albums put the 3:4 stage at physical y = 0 under the
+         // floating glass navigation bar; once the page title scrolls away, the
+         // bar background returns behind the inline title. iPad keeps legacy layout.
+@@ -261,13 +299,12 @@ struct AlbumDetailView: View {
+         let metadata = albumMetadataText(album)
+         #if os(iOS)
+         if phoneLayout.isEnabled {
+-            AlbumImmersiveHeader(
++            AlbumAMHeader(
+                 artworkURL: album.picUrl, title: album.name,
+                 subtitle: album.artist?.name ?? String(localized: "专辑"),
+                 avatarURL: album.artist?.picUrl, metadataText: metadata,
+-                artistID: album.artist?.id,
+-                motionTrack: albumMotionTrack
+-            ) { albumImmersiveActions(album) }
++                artistID: album.artist?.id
++            ) { albumAMActions(album) }
+             .padding(.bottom, -Theme.Spacing.small)
+             .sheet(isPresented: $showFullDescription) { descriptionSheet(album) }
+         } else {
+@@ -334,8 +371,61 @@ struct AlbumDetailView: View {
+     }
+     #endif
+ 
++    #if os(iOS)
++    /// Build 14 AM action row: glass shuffle | white play | glass add.
++    private func albumAMActions(_ album: AlbumDetail) -> some View {
++        HStack(spacing: Theme.Spacing.control) {
++            Button {
++                player.play(tracks: displayedTracks.shuffled(), source: .album(albumID),
++                            context: .album(id: albumID, name: album.name))
++            } label: {
++                Image(systemName: "shuffle")
++                    .font(.system(size: 18, weight: .semibold))
++                    .frame(maxWidth: .infinity)
++                    .frame(height: 54)
++                    .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
++            }
++            .buttonStyle(.plain)
++            .disabled(displayedTracks.isEmpty)
++            .accessibilityLabel("随机播放")
++
++            Button {
++                player.play(tracks: displayedTracks, source: .album(albumID),
++                            context: .album(id: albumID, name: album.name))
++            } label: {
++                HStack(spacing: 8) {
++                    Image(systemName: "play.fill")
++                    Text("播放").font(.system(size: 16, weight: .semibold))
++                }
++                .foregroundStyle(.black)
++                .frame(maxWidth: .infinity)
++                .frame(height: 54)
++                .background(.white, in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
++            }
++            .buttonStyle(.plain)
++            .disabled(displayedTracks.isEmpty)
++
++            Button { toggleSubscribe() } label: {
++                Image(systemName: isSubscribed ? "checkmark" : "plus")
++                    .font(.system(size: 18, weight: .semibold))
++                    .frame(maxWidth: .infinity)
++                    .frame(height: 54)
++                    .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
++            }
++            .buttonStyle(.plain)
++            .disabled(isSubscribing)
++            .accessibilityLabel(isSubscribed ? "取消收藏专辑" : "收藏专辑")
++        }
++    }
++    #endif
++
+     @ViewBuilder
+     private func albumMoreContent(_ album: AlbumDetail) -> some View {
++        if phoneLayout.isEnabled {
++            Button { searchFocused = true } label: {
++                Label("在专辑中搜索", systemImage: "magnifyingglass")
++            }
++        }
+         if let artist = album.artist {
+             NavigationLink(value: Destination.artist(artist.id)) {
+                 Label("查看歌手", systemImage: "person.fill")
+@@ -400,7 +490,7 @@ struct AlbumDetailView: View {
+         if phoneLayout.isEnabled {
+             // Match the immersive layout so loading does not jump from a small
+             // centered cover to a full-bleed one.
+-            AlbumImmersiveHeader(
++            AlbumAMHeader(
+                 artworkURL: nil, title: "", subtitle: "", avatarURL: nil,
+                 metadataText: "", isLoading: true
+             ) { Color.clear.frame(height: 46) }
+diff --git a/Sources/Coda/Features/Detail/PlaylistDetailView.swift b/Sources/Coda/Features/Detail/PlaylistDetailView.swift
+index dfd3fe6..7071f0c 100644
+--- a/Sources/Coda/Features/Detail/PlaylistDetailView.swift
++++ b/Sources/Coda/Features/Detail/PlaylistDetailView.swift
+@@ -222,7 +222,7 @@ struct PlaylistDetailView: View {
+                     collectionHeader(detail)
+                 } content: {
+                     #if os(iOS)
+-                    if isSearchActive && !usesPhoneHeader {
++                    if isSearchActive {
+                         HStack(spacing: Theme.Spacing.tight) {
+                             PlaylistSearchField(text: $model.filter, isFocused: $searchFocused)
+                             Button("取消") {
+@@ -303,10 +303,43 @@ struct PlaylistDetailView: View {
+         }
+         .id("playlistTop")
+         .loadingCrossfade(model.isLoading)
+-        .modifier(DetailArtworkBackground(artworkURL: displayedDetail?.coverURL))
++        .musicLibraryArtworkBackground(headerArtworkURL, style: usesPhoneHeader ? .immersive : .styleA,
++                                       flatBaseOverride: nil,
++                                       flatBaseMotionVisible: false,
++                                       extendedPoster: usesPhoneHeader)
++        .environment(\.amDetailRows, usesPhoneHeader)
+         .musicLibraryNavigationTitle(displayedDetail?.name ?? String(localized: "歌单"), enabled: true)
+         #if os(iOS)
+         .navigationBarTitleDisplayMode(.inline)
++        .navigationBarBackButtonHidden(usesPhoneHeader)
++        .ignoresSafeArea(edges: usesPhoneHeader ? Edge.Set.top : Edge.Set())
++        .toolbarBackground(usesPhoneHeader ? .hidden : .automatic, for: .navigationBar)
++        .toolbar {
++            if usesPhoneHeader, let detail = displayedDetail {
++                ToolbarItem(placement: .topBarLeading) {
++                    Button { dismiss() } label: {
++                        Image(systemName: "chevron.backward")
++                            .font(.system(size: 16, weight: .semibold))
++                            .compatGlassCircle(size: 40)
++                    }
++                    .buttonStyle(.plain)
++                    .accessibilityLabel("返回")
++                }
++                ToolbarItem(placement: .topBarTrailing) {
++                    HStack(spacing: 2) {
++                        if let shareURL = URL(string: "https://music.163.com/#/playlist?id=\(playlistID)") {
++                            ShareLink(item: shareURL) {
++                                Image(systemName: "square.and.arrow.up")
++                                    .font(.system(size: 15, weight: .semibold))
++                                    .frame(width: 38, height: 38)
++                            }
++                        }
++                        playlistMoreMenu(detail)
++                    }
++                    .compatGlass(in: Capsule())
++                }
++            }
++        }
+         .scrollDismissesKeyboard(.interactively)
+         #endif
+     }
+@@ -339,21 +372,100 @@ struct PlaylistDetailView: View {
+         }
+     }
+ 
++    /// Build 14 plan A: the liked playlist's server cover bakes a big white
++    /// heart over the first track art; use the clean first-track album art
++    /// instead and let a small glass heart badge beside the title mark it.
++    private var headerArtworkURL: String? {
++        if isLikedPlaylist, let first = model.tracks.first?.album.picUrl { return first }
++        return displayedDetail?.coverURL
++    }
++
++    private func playlistMetadataText(_ detail: PlaylistDetail) -> String {
++        detail.playCount > 0
++            ? String(localized: "\(detail.trackCount) 首歌曲 · \(Formatters.playCount(detail.playCount)) 次播放")
++            : String(localized: "\(detail.trackCount) 首歌曲")
++    }
++
+     private func collectionHeader(_ detail: PlaylistDetail) -> some View {
++        #if os(iOS)
++        if usesPhoneHeader {
++            AlbumAMHeader(
++                artworkURL: headerArtworkURL, title: detail.name,
++                subtitle: detail.creator?.nickname ?? provider.name,
++                avatarURL: detail.creator?.avatarUrl,
++                metadataText: playlistMetadataText(detail),
++                showsHeartBadge: isLikedPlaylist
++            ) { playlistAMActions(detail) }
++            .padding(.bottom, -Theme.Spacing.small)
++        } else {
++            legacyCollectionHeader(detail)
++        }
++        #else
++        legacyCollectionHeader(detail)
++        #endif
++    }
++
++    private func legacyCollectionHeader(_ detail: PlaylistDetail) -> some View {
+         PlaylistHeader(
+             artworkURL: detail.coverURL,
+             title: detail.name,
+             subtitle: detail.creator?.nickname ?? provider.name,
+             avatarURL: detail.creator?.avatarUrl,
+-            metadataText: detail.playCount > 0
+-                ? String(localized: "\(detail.trackCount) 首歌曲 · \(Formatters.playCount(detail.playCount)) 次播放")
+-                : String(localized: "\(detail.trackCount) 首歌曲"),
++            metadataText: playlistMetadataText(detail),
+             filter: $model.filter, searchFocused: $searchFocused
+         ) {
+             detailActions(detail)
+         }
+     }
+ 
++    #if os(iOS)
++    /// Build 14 AM action row: glass shuffle | white play | glass save.
++    private func playlistAMActions(_ detail: PlaylistDetail) -> some View {
++        HStack(spacing: Theme.Spacing.control) {
++            Button {
++                player.play(tracks: playable.shuffled(), source: detail.playSource,
++                            context: .playlist(id: playlistID, name: detail.name))
++            } label: {
++                Image(systemName: "shuffle")
++                    .font(.system(size: 18, weight: .semibold))
++                    .frame(maxWidth: .infinity)
++                    .frame(height: 54)
++                    .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
++            }
++            .buttonStyle(.plain)
++            .disabled(playable.isEmpty)
++            .accessibilityLabel("随机播放")
++
++            Button {
++                player.play(tracks: playable, source: detail.playSource,
++                            context: .playlist(id: playlistID, name: detail.name))
++            } label: {
++                HStack(spacing: 8) {
++                    Image(systemName: "play.fill")
++                    Text("播放").font(.system(size: 16, weight: .semibold))
++                }
++                .foregroundStyle(.black)
++                .frame(maxWidth: .infinity)
++                .frame(height: 54)
++                .background(.white, in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
++            }
++            .buttonStyle(.plain)
++            .disabled(playable.isEmpty)
++
++            Button { toggleSubscribe(detail) } label: {
++                Image(systemName: (detail.subscribed || isOwnPlaylist) ? "checkmark" : "plus")
++                    .font(.system(size: 18, weight: .semibold))
++                    .frame(maxWidth: .infinity)
++                    .frame(height: 54)
++                    .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
++            }
++            .buttonStyle(.plain)
++            .disabled(isSubscribing || !canSubscribe(detail))
++            .accessibilityLabel((detail.subscribed || isOwnPlaylist) ? "已收藏歌单" : "收藏歌单")
++        }
++    }
++    #endif
++
+     private func detailActions(_ detail: PlaylistDetail, horizontalPadding: CGFloat? = nil) -> some View {
+         PlaylistPrimaryActions(
+             isSaved: detail.subscribed || isOwnPlaylist,
+@@ -372,6 +484,16 @@ struct PlaylistDetailView: View {
+     }
+     private func playlistMoreMenu(_ detail: PlaylistDetail) -> some View {
+         Menu {
++                #if os(iOS)
++                if supportsPlaylistSearch {
++                    Button {
++                        showSearch = true
++                        searchFocused = true
++                    } label: {
++                        Label("在歌单中搜索", systemImage: "magnifyingglass")
++                    }
++                }
++                #endif
+                 if let description = detail.description, !description.isEmpty {
+                     Button { showFullDescription = true } label: {
+                         Label("歌单简介", systemImage: "text.alignleft")
+diff --git a/Sources/Coda/Features/MainWindow.swift b/Sources/Coda/Features/MainWindow.swift
+index 1c439e7..b5e8ace 100644
+--- a/Sources/Coda/Features/MainWindow.swift
++++ b/Sources/Coda/Features/MainWindow.swift
+@@ -192,6 +192,11 @@ struct MainWindow: View {
+ 
+     private var compactBottomChromeHeight: CGFloat {
+         let metrics = Theme.Layout.FloatingChrome.self
++        // Build 14: pushed detail pages hide the tab bar (AM parity), so the
++        // reserved clearance shrinks to the floating mini player alone.
++        if !activePath.isEmpty {
++            return metrics.miniPlayerHeight + metrics.bottomMargin
++        }
+         return metrics.fullChromeClearance - metrics.extraPadding
+     }
+ 
+@@ -650,18 +655,48 @@ struct MainWindow: View {
+     private var compactBottomChrome: some View {
+         VStack(spacing: Theme.Layout.FloatingChrome.barSpacing) {
+             #if os(iOS)
+-            IOSMiniPlayerBar(presentation: .legacyOverlay, transitionNamespace: compactPlayerNamespace)
+-                .frame(height: Theme.Layout.FloatingChrome.miniPlayerHeight)
++            if activePath.isEmpty {
++                IOSMiniPlayerBar(presentation: .legacyOverlay, transitionNamespace: compactPlayerNamespace)
++                    .frame(height: Theme.Layout.FloatingChrome.miniPlayerHeight)
++                    .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
++                GlassTabBar(items: IOSTab.barItems, selection: compactTabSelection, onReselect: popToRoot)
++                    .frame(height: Theme.Layout.FloatingChrome.tabBarHeight)
++                    .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
++            } else {
++                // Build 14 AM detail chrome: tab bar hidden; lyric + search
++                // glass circles flank the floating mini player.
++                HStack(spacing: Theme.Layout.FloatingChrome.barSpacing) {
++                    Button { PlayerService.shared.showNowPlaying = true } label: {
++                        Image(systemName: "quote.bubble")
++                            .font(.system(size: 16, weight: .semibold))
++                            .compatGlassCircle(size: 52)
++                    }
++                    .buttonStyle(.plain)
++                    .accessibilityLabel("歌词")
++                    IOSMiniPlayerBar(presentation: .legacyOverlay, transitionNamespace: compactPlayerNamespace)
++                        .frame(height: Theme.Layout.FloatingChrome.miniPlayerHeight)
++                    Button {
++                        compactTabSelection.wrappedValue = .search
++                        searchFocusRequested = true
++                    } label: {
++                        Image(systemName: "magnifyingglass")
++                            .font(.system(size: 16, weight: .semibold))
++                            .compatGlassCircle(size: 52)
++                    }
++                    .buttonStyle(.plain)
++                    .accessibilityLabel("搜索")
++                }
+                 .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
++            }
+             #else
+             IOSMiniPlayerBar(presentation: .legacyOverlay)
+                 .frame(height: Theme.Layout.FloatingChrome.miniPlayerHeight)
+                 .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
+                 .modifier(NowPlayingZoomSourceReporter())
+-            #endif
+             GlassTabBar(items: IOSTab.barItems, selection: compactTabSelection, onReselect: popToRoot)
+                 .frame(height: Theme.Layout.FloatingChrome.tabBarHeight)
+                 .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
++            #endif
+         }
+         .padding(.bottom, Theme.Layout.FloatingChrome.bottomMargin)
+         .frame(height: compactBottomChromeHeight)
+diff --git a/Sources/Coda/Features/Shared/TrackList.swift b/Sources/Coda/Features/Shared/TrackList.swift
+index 106eb8d..261d8ab 100644
+--- a/Sources/Coda/Features/Shared/TrackList.swift
++++ b/Sources/Coda/Features/Shared/TrackList.swift
+@@ -85,6 +85,16 @@ extension EnvironmentValues {
+     }
+ }
+ 
++private struct AMDetailRowsKey: EnvironmentKey { static let defaultValue = false }
++extension EnvironmentValues {
++    /// Build 14 AM-style detail rows (phone album/playlist): numbered, no
++    /// artwork, no duration, trailing ellipsis menu instead of like+duration.
++    var amDetailRows: Bool {
++        get { self[AMDetailRowsKey.self] }
++        set { self[AMDetailRowsKey.self] = newValue }
++    }
++}
++
+ struct TrackRow: View {
+     /// Shared with the home chart header to keep its disclosure on the rank centerline.
+     static let chartRankColumnWidth: CGFloat = 52
+@@ -124,6 +134,7 @@ struct TrackRow: View {
+     @Environment(\.denseTrackRows) private var denseRows
+     @Environment(\.trackVersions) private var trackVersions
+     @Environment(\.showsTrackPlatformMarks) private var showsPlatformMarks
++    @Environment(\.amDetailRows) private var amDetailRows
+     @ScaledMetric(relativeTo: .body) private var compactAlbumRowHeight: CGFloat = 50
+     // Native cells retain this view graph when rebound to another song. Scope
+     // transient state and asynchronous completions to the song they belong to.
+@@ -176,7 +187,7 @@ struct TrackRow: View {
+     private var needsNetwork: Bool { downloadState.needsNetwork }
+     private var showsArtwork: Bool {
+         #if os(iOS)
+-        return true
++        return !amDetailRows
+         #else
+         return style != .albumTrack
+         #endif
+@@ -185,7 +196,7 @@ struct TrackRow: View {
+     private var hidesLeadingIndex: Bool {
+         if chartRank != nil { return true }
+         #if os(iOS)
+-        return !highlightsTopRanks
++        return !(highlightsTopRanks || amDetailRows)
+         #else
+         return !highlightsTopRanks
+         #endif
+@@ -263,7 +274,16 @@ struct TrackRow: View {
+                     .foregroundStyle(.tertiary)
+             }
+ 
+-            if showsTrailingActions {
++            if amDetailRows {
++                Menu { contextMenuItems } label: {
++                    Image(systemName: "ellipsis")
++                        .font(.system(size: 14, weight: .semibold))
++                        .foregroundStyle(.tertiary)
++                        .frame(width: Self.durationColumnWidth, height: 28)
++                        .contentShape(Rectangle())
++                }
++                .padding(.leading, Theme.Spacing.control)
++            } else if showsTrailingActions {
+                 likeAndDuration
+                     .padding(.leading, Theme.Spacing.control)
+             }
