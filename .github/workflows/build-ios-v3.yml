@@ -1,1 +1,148 @@
-name: build-ios-v3-clean\non:\n  push:\n    branches:\n      - ios-v3-clean\n  workflow_dispatch:\n\npermissions:\n  contents: write\n\nconcurrency:\n  group: build-ios-v3-clean\n  cancel-in-progress: false\n\nenv:\n  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer\n  UPSTREAM_SHA: 1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c\n  RELEASE_TAG: ios-v3-clean-dev\n\njobs:\n  build:\n    runs-on: macos-26\n    timeout-minutes: 45\n    steps:\n      - name: Checkout build recipe\n        uses: actions/checkout@v4\n\n      - name: Verify Xcode 26.3 toolchain\n        run: |\n          xcodebuild -version\n          ls -d /Applications/Xcode_26.3.app/Contents/Developer\n\n      - name: Report started to status branch\n        continue-on-error: true\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n        run: |\n          bash \"$GITHUB_WORKSPACE/scripts/report-status.sh\" \"RUNNING (V3 CLEAN): Xcode ok, fetching upstream source and applying clean patches\" || true\n\n      - name: Fetch upstream source and apply clean patches\n        run: |\n          set -euo pipefail\n          mkdir -p \"$RUNNER_TEMP/work\"\n          curl -fsSL --retry 3 \"https://codeload.github.com/Wow-CaiCai/Coda/tar.gz/${UPSTREAM_SHA}\" -o \"$RUNNER_TEMP/upstream.tar.gz\"\n          tar -xzf \"$RUNNER_TEMP/upstream.tar.gz\" -C \"$RUNNER_TEMP/work\"\n          mv \"$RUNNER_TEMP/work/Coda-${UPSTREAM_SHA}\" \"$RUNNER_TEMP/work/src\"\n          cd \"$RUNNER_TEMP/work/src\"\n          git init -q\n\n          CLEAN01_PATCH=\"$RUNNER_TEMP/clean-01-am-detail.patch\"\n          cat \"$GITHUB_WORKSPACE/patches/clean-01-am-detail.part-aa\" \\\n              \"$GITHUB_WORKSPACE/patches/clean-01-am-detail.part-ab\" \\\n              \"$GITHUB_WORKSPACE/patches/clean-01-am-detail.part-ac\" \\\n              \"$GITHUB_WORKSPACE/patches/clean-01-am-detail.part-ad\" > \"$CLEAN01_PATCH\"\n          test -s \"$CLEAN01_PATCH\"\n          CLEAN01_SHA=\"512777ab9b95d9f4f2bca86d04ae843a83255a462b1dc00793d4f9cf4ee22b6c\"\n          if command -v sha256sum >/dev/null 2>&1; then\n            printf '%s  %s\\n' \"$CLEAN01_SHA\" \"$CLEAN01_PATCH\" | sha256sum -c -\n          else\n            printf '%s  %s\\n' \"$CLEAN01_SHA\" \"$CLEAN01_PATCH\" | shasum -a 256 -c -\n          fi\n          git apply --check --whitespace=nowarn \"$CLEAN01_PATCH\"\n          git apply --whitespace=nowarn \"$CLEAN01_PATCH\"\n          echo \"Applied clean-01-am-detail.patch cleanly (SHA256 verified).\"\n          cat \"$CLEAN01_PATCH\" > \"$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean-full.patch\"\n          echo \"SOURCE_DIR=$RUNNER_TEMP/work/src\" >> \"$GITHUB_ENV\"\n\n      - name: Build unsigned iOS app (Release)\n        run: |\n          set -o pipefail\n          xcodebuild \\\n            -workspace \"$SOURCE_DIR/ios/CodaIOS.xcworkspace\" \\\n            -scheme CodaIOS \\\n            -configuration Release \\\n            -destination 'generic/platform=iOS' \\\n            -derivedDataPath \"$RUNNER_TEMP/ios-dd\" \\\n            CODE_SIGNING_ALLOWED=NO \\\n            CODE_SIGNING_REQUIRED=NO \\\n            MARKETING_VERSION=0.1.8 \\\n            CURRENT_PROJECT_VERSION=${{ github.run_number }} \\\n            build 2>&1 | tee \"$RUNNER_TEMP/xcodebuild.log\"\n\n      - name: Report compile finished\n        continue-on-error: true\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n        run: |\n          bash \"$GITHUB_WORKSPACE/scripts/report-status.sh\" \"RUNNING (V3 CLEAN): xcodebuild succeeded! Packaging and uploading IPA...\" || true\n\n      - name: Package unsigned IPA\n        run: |\n          set -euo pipefail\n          APP=\"$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app\"\n          test -d \"$APP\"\n          mkdir -p \"$RUNNER_TEMP/payload/Payload\"\n          cp -R \"$APP\" \"$RUNNER_TEMP/payload/Payload/\"\n          IPA=\"$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean.ipa\"\n          (cd \"$RUNNER_TEMP/payload\" && zip -qry \"$IPA\" Payload)\n          ls -lh \"$IPA\"\n          echo \"IPA_PATH=$IPA\" >> \"$GITHUB_ENV\"\n          EXE=$(/usr/libexec/PlistBuddy -c \"Print :CFBundleExecutable\" \"$APP/Info.plist\")\n          echo \"Binary AM detail page symbol count:\"\n          strings \"$APP/$EXE\" | grep -c \"AMDetailPage\" || true\n          echo \"Binary AM backdrop engine symbol count:\"\n          strings \"$APP/$EXE\" | grep -c \"AMCoverBackdropEngine\" || true\n\n      - name: Publish IPA and build log to rolling pre-release\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n        run: |\n          set -euo pipefail\n          RELEASE_NOTES=\"干净重基包（版本 0.1.8）：从纯上游 1e8deb6 (0.1.7) 起，不叠任何旧补丁。iPhone 专辑页/歌单页换成 AM iOS 26 版式——全出血头图、压底居中标题/歌手/元数据、悬浮玻璃返回与分享、玻璃 shuffle＋白播放＋收藏三钮、纯序号无缩略图列表、滚动磨砂粘性顶栏、悬浮迷你底栏（左歌词、右搜索），详情页隐藏整条标签栏；背景为 B 呼吸放大封面（同心放大＋重模糊＋慢域扭曲＋呼吸光晕）；头图动态源为 AM-only（梯队 1 完整 1:1 mp4 静音循环＋慢缩放，梯队 2 静态兜底，无动态回退静态＋B 呼吸）；歌单为去心单封面全出血＋标题旁小玻璃心徽章。播放页满屏动效为上游原版自带、未改动；不碰评论区、MV、歌单 PlaylistDetailHero 与 .styleA；iPad/Mac 分支保持上游。上游基线 1e8deb6 (0.1.7)，Coda 许可 AGPL-3.0。\"\n          gh release view \"$RELEASE_TAG\" --repo \"$GITHUB_REPOSITORY\" >/dev/null 2>&1 || \\\n            gh release create \"$RELEASE_TAG\" --repo \"$GITHUB_REPOSITORY\" --prerelease \\\n              --title \"Coda iOS V3 干净重基（AM 版式）\" \\\n              --notes \"$RELEASE_NOTES\"\n          gh release edit \"$RELEASE_TAG\" --repo \"$GITHUB_REPOSITORY\" --notes \"$RELEASE_NOTES\" || true\n          gh release upload \"$RELEASE_TAG\" \"$IPA_PATH\" \"$RUNNER_TEMP/xcodebuild.log\" \"$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean-full.patch\" --repo \"$GITHUB_REPOSITORY\" --clobber\n          gh release view \"$RELEASE_TAG\" --repo \"$GITHUB_REPOSITORY\" --json assets,url\n\n      - name: Upload build log on failure\n        if: failure()\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n        run: |\n          if [ -f \"$RUNNER_TEMP/xcodebuild.log\" ]; then\n            gh release view \"$RELEASE_TAG\" --repo \"$GITHUB_REPOSITORY\" >/dev/null 2>&1 || \\\n              gh release create \"$RELEASE_TAG\" --repo \"$GITHUB_REPOSITORY\" --prerelease \\\n                --title \"Coda iOS V3 干净重基（AM 版式）\" \\\n                --notes \"自动构建记录\"\n            gh release upload \"$RELEASE_TAG\" \"$RUNNER_TEMP/xcodebuild.log\" --repo \"$GITHUB_REPOSITORY\" --clobber\n          fi\n\n      - name: Report success\n        if: success()\n        continue-on-error: true\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n        run: |\n          bash \"$GITHUB_WORKSPACE/scripts/report-status.sh\" \"SUCCESS (V3 CLEAN): unsigned IPA uploaded to pre-release tag ios-v3-clean-dev -> Coda-iOS-0.1.8-v3-clean.ipa\" || true\n\n      - name: Report failure\n        if: failure()\n        continue-on-error: true\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n        run: |\n          bash \"$GITHUB_WORKSPACE/scripts/report-status.sh\" \"FAILURE (V3 CLEAN): see compile errors and log tail below (also uploaded to release ios-v3-clean-dev)\" || true\n
+name: build-ios-v3-clean
+on:
+  push:
+    branches:
+      - ios-v3-clean
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ios-v3-clean
+  cancel-in-progress: false
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+  UPSTREAM_SHA: 1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c
+  RELEASE_TAG: ios-v3-clean-dev
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@v4
+
+      - name: Verify Xcode 26.3 toolchain
+        run: |
+          xcodebuild -version
+          ls -d /Applications/Xcode_26.3.app/Contents/Developer
+
+      - name: Report started to status branch
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/report-status.sh" "RUNNING (V3 CLEAN): Xcode ok, fetching upstream source and applying clean patches" || true
+
+      - name: Fetch upstream source and apply clean patches
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/work"
+          curl -fsSL --retry 3 "https://codeload.github.com/Wow-CaiCai/Coda/tar.gz/${UPSTREAM_SHA}" -o "$RUNNER_TEMP/upstream.tar.gz"
+          tar -xzf "$RUNNER_TEMP/upstream.tar.gz" -C "$RUNNER_TEMP/work"
+          mv "$RUNNER_TEMP/work/Coda-${UPSTREAM_SHA}" "$RUNNER_TEMP/work/src"
+          cd "$RUNNER_TEMP/work/src"
+          git init -q
+
+          CLEAN01_PATCH="$RUNNER_TEMP/clean-01-am-detail.patch"
+          cat "$GITHUB_WORKSPACE/patches/clean-01-am-detail.part-aa" \
+              "$GITHUB_WORKSPACE/patches/clean-01-am-detail.part-ab" \
+              "$GITHUB_WORKSPACE/patches/clean-01-am-detail.part-ac" \
+              "$GITHUB_WORKSPACE/patches/clean-01-am-detail.part-ad" > "$CLEAN01_PATCH"
+          test -s "$CLEAN01_PATCH"
+          CLEAN01_SHA="512777ab9b95d9f4f2bca86d04ae843a83255a462b1dc00793d4f9cf4ee22b6c"
+          if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$CLEAN01_SHA" "$CLEAN01_PATCH" | sha256sum -c -
+          else
+            printf '%s  %s\n' "$CLEAN01_SHA" "$CLEAN01_PATCH" | shasum -a 256 -c -
+          fi
+          git apply --check --whitespace=nowarn "$CLEAN01_PATCH"
+          git apply --whitespace=nowarn "$CLEAN01_PATCH"
+          echo "Applied clean-01-am-detail.patch cleanly (SHA256 verified)."
+          cat "$CLEAN01_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean-full.patch"
+          echo "SOURCE_DIR=$RUNNER_TEMP/work/src" >> "$GITHUB_ENV"
+
+      - name: Build unsigned iOS app (Release)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace "$SOURCE_DIR/ios/CodaIOS.xcworkspace" \
+            -scheme CodaIOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION=0.1.8 \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Report compile finished
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/report-status.sh" "RUNNING (V3 CLEAN): xcodebuild succeeded! Packaging and uploading IPA..." || true
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          test -d "$APP"
+          mkdir -p "$RUNNER_TEMP/payload/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          IPA="$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean.ipa"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$IPA" Payload)
+          ls -lh "$IPA"
+          echo "IPA_PATH=$IPA" >> "$GITHUB_ENV"
+          EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")
+          echo "Binary AM detail page symbol count:"
+          strings "$APP/$EXE" | grep -c "AMDetailPage" || true
+          echo "Binary AM backdrop engine symbol count:"
+          strings "$APP/$EXE" | grep -c "AMCoverBackdropEngine" || true
+
+      - name: Publish IPA and build log to rolling pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          RELEASE_NOTES="干净重基包（版本 0.1.8）：从纯上游 1e8deb6 (0.1.7) 起，不叠任何旧补丁。iPhone 专辑页/歌单页换成 AM iOS 26 版式——全出血头图、压底居中标题/歌手/元数据、悬浮玻璃返回与分享、玻璃 shuffle＋白播放＋收藏三钮、纯序号无缩略图列表、滚动磨砂粘性顶栏、悬浮迷你底栏（左歌词、右搜索），详情页隐藏整条标签栏；背景为 B 呼吸放大封面（同心放大＋重模糊＋慢域扭曲＋呼吸光晕）；头图动态源为 AM-only（梯队 1 完整 1:1 mp4 静音循环＋慢缩放，梯队 2 静态兜底，无动态回退静态＋B 呼吸）；歌单为去心单封面全出血＋标题旁小玻璃心徽章。播放页满屏动效为上游原版自带、未改动；不碰评论区、MV、歌单 PlaylistDetailHero 与 .styleA；iPad/Mac 分支保持上游。上游基线 1e8deb6 (0.1.7)，Coda 许可 AGPL-3.0。"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "Coda iOS V3 干净重基（AM 版式）" \
+              --notes "$RELEASE_NOTES"
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes "$RELEASE_NOTES" || true
+          gh release upload "$RELEASE_TAG" "$IPA_PATH" "$RUNNER_TEMP/xcodebuild.log" "$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean-full.patch" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets,url
+
+      - name: Upload build log on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f "$RUNNER_TEMP/xcodebuild.log" ]; then
+            gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+              gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
+                --title "Coda iOS V3 干净重基（AM 版式）" \
+                --notes "自动构建记录"
+            gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/xcodebuild.log" --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+
+      - name: Report success
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/report-status.sh" "SUCCESS (V3 CLEAN): unsigned IPA uploaded to pre-release tag ios-v3-clean-dev -> Coda-iOS-0.1.8-v3-clean.ipa" || true
+
+      - name: Report failure
+        if: failure()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/report-status.sh" "FAILURE (V3 CLEAN): see compile errors and log tail below (also uploaded to release ios-v3-clean-dev)" || true

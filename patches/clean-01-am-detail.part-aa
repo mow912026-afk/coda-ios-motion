@@ -1,1 +1,375 @@
-diff --git a/Sources/Coda/Features/Detail/AMDetailBackdrop.swift b/Sources/Coda/Features/Detail/AMDetailBackdrop.swift\nnew file mode 100644\nindex 0000000..111415b\n--- /dev/null\n+++ b/Sources/Coda/Features/Detail/AMDetailBackdrop.swift\n@@ -0,0 +1,483 @@\n+#if os(iOS)\n+import SwiftUI\n+import UIKit\n+\n+/// 成品背景：同一张封面的三张低频扭曲变体（交叉淡入淡出＝慢域扭曲）＋ 底部平均色。\n+struct AMBackdropResult {\n+    let variants: [CGImage]\n+    let bottomColor: Color\n+}\n+\n+private final class AMBackdropBox: NSObject {\n+    let result: AMBackdropResult\n+    init(_ result: AMBackdropResult) { self.result = result }\n+}\n+\n+/// 纯 Swift 渲染器（无 CoreImage 滤镜图、无 UIKit 视图类型）：\n+/// 同心放大采样（镜像反射双线性）→ 可分离 sRGB 高斯模糊 → 线性光自适应借色/饱和/亮度压缩\n+/// → 平滑亮度包络 → 软膝色调映射 → 亚 LSB 抖动。\n+/// 所有几何常数都在参考宽度 1179 的坐标系里求值，竖屏 iPhone 任意宽高比共用同一构图。\n+enum AMCoverBackdropEngine {\n+    private static let refW: Double = 1179.0\n+    private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!\n+    /// 头图高度占页宽的比例，与 `AMDetailPage` 的头图一致。\n+    static let heroRatio: Double = 1.08\n+    /// 背景取封面的中段：放大到 1.9 倍页宽，中心落在头图以下可见区的中点。\n+    private static let zoomSide: Double = 1.9\n+    /// 低频域扭曲幅度（参考坐标）。\n+    private static let warpAmplitude: Double = 0.085\n+\n+    private static let linearToSrgbLUT: [Float] = {\n+        (0...16384).map { i in\n+            let v = Double(i) / 16384.0\n+            let s = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055\n+            return Float(s)\n+        }\n+    }()\n+\n+    @inline(__always)\n+    private static func srgbToLinear(_ v: Double) -> Double {\n+        v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)\n+    }\n+\n+    @inline(__always)\n+    private static func linearToSrgb(_ v: Double) -> Float {\n+        let x = v <= 0 ? 0 : (v >= 1 ? 1 : v)\n+        let f = x * 16384.0\n+        let i = Int(f)\n+        if i >= 16384 { return linearToSrgbLUT[16384] }\n+        let frac = Float(f - Double(i))\n+        let a = linearToSrgbLUT[i]\n+        let b = linearToSrgbLUT[i + 1]\n+        return a + (b - a) * frac\n+    }\n+\n+    @inline(__always)\n+    private static func smoothstep(_ a: Double, _ b: Double, _ x: Double) -> Double {\n+        if x <= a { return 0 }\n+        if x >= b { return 1 }\n+        let t = (x - a) / (b - a)\n+        return t * t * (3.0 - 2.0 * t)\n+    }\n+\n+    @inline(__always)\n+    private static func luminance(_ r: Double, _ g: Double, _ b: Double) -> Double {\n+        0.2126 * r + 0.7152 * g + 0.0722 * b\n+    }\n+\n+    @inline(__always)\n+    private static func reflectSampleIndex(_ i: Int, _ size: Int) -> Int {\n+        let period = 2 * (size - 1)\n+        if period <= 0 { return 0 }\n+        let m = ((i % period) + period) % period\n+        return m < size ? m : period - m\n+    }\n+\n+    @inline(__always)\n+    private static func mirrorConvIndex(_ i: Int, _ size: Int) -> Int {\n+        if i < 0 { return -i }\n+        if i >= size { return 2 * size - 2 - i }\n+        return i\n+    }\n+\n+    private static func gaussianKernel(_ sigma: Double) -> [Double] {\n+        let s = max(sigma, 0.01)\n+        let radius = max(1, Int(ceil(3.0 * s)))\n+        var kernel = [Double](repeating: 0, count: 2 * radius + 1)\n+        var sum = 0.0\n+        for i in -radius...radius {\n+            let v = exp(-0.5 * Double(i * i) / (s * s))\n+            kernel[i + radius] = v\n+            sum += v\n+        }\n+        if sum > 0 {\n+            for i in 0..<kernel.count { kernel[i] /= sum }\n+        }\n+        return kernel\n+    }\n+\n+    private static func separableBlur(_ src: [Double], width: Int, height: Int,\n+                                      channels: Int, sigmaX: Double, sigmaY: Double) -> [Double] {\n+        let kx = gaussianKernel(sigmaX)\n+        let ky = gaussianKernel(sigmaY)\n+        let rx = kx.count / 2\n+        let ry = ky.count / 2\n+        var tmp = [Double](repeating: 0, count: src.count)\n+        var dst = [Double](repeating: 0, count: src.count)\n+\n+        var colOffsets = [[Int]](repeating: [], count: width)\n+        for x in 0..<width {\n+            colOffsets[x] = (-rx...rx).map { mirrorConvIndex(x + $0, width) }\n+        }\n+        let rowIndices = (0..<height).map { y -> [Int] in\n+            (-ry...ry).map { mirrorConvIndex(y + $0, height) }\n+        }\n+\n+        if channels == 3 {\n+            let stride = 3\n+            for y in 0..<height {\n+                let row = y * width * stride\n+                for x in 0..<width {\n+                    let offsets = colOffsets[x]\n+                    var a0 = 0.0, a1 = 0.0, a2 = 0.0\n+                    for t in 0..<kx.count {\n+                        let base = row + offsets[t] * stride\n+                        let w = kx[t]\n+                        a0 += src[base] * w\n+                        a1 += src[base + 1] * w\n+                        a2 += src[base + 2] * w\n+                    }\n+                    let out = row + x * stride\n+                    tmp[out] = a0; tmp[out + 1] = a1; tmp[out + 2] = a2\n+                }\n+            }\n+            for y in 0..<height {\n+                let rIdx = rowIndices[y]\n+                let outRow = y * width * stride\n+                for x in 0..<width {\n+                    var a0 = 0.0, a1 = 0.0, a2 = 0.0\n+                    for t in 0..<ky.count {\n+                        let base = rIdx[t] * width * stride + x * stride\n+                        let w = ky[t]\n+                        a0 += tmp[base] * w\n+                        a1 += tmp[base + 1] * w\n+                        a2 += tmp[base + 2] * w\n+                    }\n+                    let out = outRow + x * stride\n+                    dst[out] = a0; dst[out + 1] = a1; dst[out + 2] = a2\n+                }\n+            }\n+        } else {\n+            for y in 0..<height {\n+                let row = y * width\n+                for x in 0..<width {\n+                    let offsets = colOffsets[x]\n+                    var acc = 0.0\n+                    for t in 0..<kx.count { acc += src[row + offsets[t]] * kx[t] }\n+                    tmp[row + x] = acc\n+                }\n+            }\n+            for y in 0..<height {\n+                let rIdx = rowIndices[y]\n+                for x in 0..<width {\n+                    var acc = 0.0\n+                    for t in 0..<ky.count { acc += tmp[rIdx[t] * width + x] * ky[t] }\n+                    dst[y * width + x] = acc\n+                }\n+            }\n+        }\n+        return dst\n+    }\n+\n+    /// 渲染一张背景变体。`warpPhase` 只改变低频域扭曲的相位，同一张封面的不同相位\n+    /// 之间交叉淡入淡出，就是页面上的「慢域扭曲」。\n+    static func render(source cgImage: CGImage, aspect: CGFloat,\n+                       warpPhase: Double) -> (image: CGImage, bottom: (Double, Double, Double))? {\n+        let safeAspect = Double(min(max(aspect, 1.4), 3.0))\n+        let w = 192\n+        let h = max(48, Int((Double(w) * safeAspect).rounded()))\n+        let k = Double(w) / refW\n+\n+        let srcSide = 256\n+        var srcBytes = [UInt8](repeating: 0, count: srcSide * srcSide * 4)\n+        guard let srcCtx = srcBytes.withUnsafeMutableBytes({ raw -> CGContext? in\n+            guard let base = raw.baseAddress else { return nil }\n+            return CGContext(data: base, width: srcSide, height: srcSide,\n+                             bitsPerComponent: 8, bytesPerRow: srcSide * 4,\n+                             space: colorSpace,\n+                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)\n+        }) else { return nil }\n+        srcCtx.interpolationQuality = .high\n+        srcCtx.draw(cgImage, in: CGRect(x: 0, y: 0, width: srcSide, height: srcSide))\n+\n+        let heroHeight = heroRatio * refW\n+        let pageHeight = safeAspect * refW\n+        let side = zoomSide * refW\n+        let leftX = refW * 0.5 - side * 0.5\n+        let topY = (heroHeight + pageHeight) * 0.5 - side * 0.5\n+        let warp = warpAmplitude * refW\n+        let twoPi = 2.0 * Double.pi\n+\n+        var sampled = [Double](repeating: 0, count: w * h * 3)\n+        for y in 0..<h {\n+            let v = (Double(y) + 0.5) / Double(h)\n+            let yr = (Double(y) + 0.5) / k\n+            for x in 0..<w {\n+                let u = (Double(x) + 0.5) / Double(w)\n+                let xr = (Double(x) + 0.5) / k\n+                let dx = warp * (sin(twoPi * (v * 1.15 + u * 0.35) + warpPhase)\n+                                + 0.5 * sin(twoPi * (v * 2.3 - u * 0.6) + warpPhase * 1.7))\n+                let dy = warp * (cos(twoPi * (u * 0.9 - v * 0.4) + warpPhase * 1.3)\n+                                + 0.5 * cos(twoPi * (u * 1.9 + v * 0.7) + warpPhase * 2.1))\n+                let sx = (xr + dx - leftX) * Double(srcSide) / side\n+                let sy = (yr + dy - topY) * Double(srcSide) / side\n+                let x0 = Int(sx.rounded(.down))\n+                let y0 = Int(sy.rounded(.down))\n+                let fx = sx - Double(x0)\n+                let fy = sy - Double(y0)\n+                let row0 = reflectSampleIndex(y0, srcSide) * srcSide\n+                let row1 = reflectSampleIndex(y0 + 1, srcSide) * srcSide\n+                let col0 = reflectSampleIndex(x0, srcSide)\n+                let col1 = reflectSampleIndex(x0 + 1, srcSide)\n+                let p00 = (row0 + col0) * 4, p10 = (row0 + col1) * 4\n+                let p01 = (row1 + col0) * 4, p11 = (row1 + col1) * 4\n+                let w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy)\n+                let w01 = (1 - fx) * fy, w11 = fx * fy\n+                let o = (y * w + x) * 3\n+                for c in 0..<3 {\n+                    sampled[o + c] = (Double(srcBytes[p00 + c]) * w00 + Double(srcBytes[p10 + c]) * w10\n+                                    + Double(srcBytes[p01 + c]) * w01 + Double(srcBytes[p11 + c]) * w11) / 255.0\n+                }\n+            }\n+        }\n+\n+        let blurred = separableBlur(sampled, width: w, height: h, channels: 3,\n+                                    sigmaX: 0.110 * Double(w), sigmaY: 0.135 * Double(w))\n+\n+        let pixelCount = w * h\n+        var lin = [Double](repeating: 0, count: pixelCount * 3)\n+        var sumR = 0.0, sumG = 0.0, sumB = 0.0\n+        for p in 0..<pixelCount {\n+            let o = p * 3\n+            let r = srgbToLinear(blurred[o]), g = srgbToLinear(blurred[o + 1]), b = srgbToLinear(blurred[o + 2])\n+            lin[o] = r; lin[o + 1] = g; lin[o + 2] = b\n+            sumR += r; sumG += g; sumB += b\n+        }\n+        let nD = Double(max(pixelCount, 1))\n+        let fR = sumR / nD, fG = sumG / nD, fB = sumB / nD\n+        // 锚定色相方向：场均值加饱和。\n+        let fL = luminance(fR, fG, fB)\n+        let aR = max(fL + 1.5 * (fR - fL), 0.0)\n+        let aG = max(fL + 1.5 * (fG - fL), 0.0)\n+        let aB = max(fL + 1.5 * (fB - fL), 0.0)\n+        let aDirL = max(luminance(aR, aG, aB), 1e-6)\n+        let aDir = (aR / aDirL, aG / aDirL, aB / aDirL)\n+\n+        var linSat = [Double](repeating: 0, count: pixelCount * 3)\n+        for p in 0..<pixelCount {\n+            let o = p * 3\n+            let r = lin[o], g = lin[o + 1], b = lin[o + 2]\n+            let mx = max(r, max(g, b)), mn = min(r, min(g, b))\n+            let satScore = mx > 0 ? (mx - mn) / (mx + 1e-6) : 0\n+            // 低饱和灰黑区向封面主色方向借色，鲜艳区保持自己的色相。\n+            let t = smoothstep(0.14, 0.48, satScore)\n+            let localW = 0.12 + (0.92 - 0.12) * t\n+            let lum = max(luminance(r, g, b), 1e-6)\n+            let dR = localW * (r / lum) + (1.0 - localW) * aDir.0\n+            let dG = localW * (g / lum) + (1.0 - localW) * aDir.1\n+            let dB = localW * (b / lum) + (1.0 - localW) * aDir.2\n+            let norm = max(luminance(dR, dG, dB), 1e-5)\n+            let mr = dR / norm * lum, mg = dG / norm * lum, mb = dB / norm * lum\n+            let lm = luminance(mr, mg, mb)\n+            let sr = max(lm + 1.28 * (mr - lm), 0)\n+            let sg = max(lm + 1.28 * (mg - lm), 0)\n+            let sb = max(lm + 1.28 * (mb - lm), 0)\n+            let l0 = luminance(sr, sg, sb) + 1e-6\n+            let inv = 1.0 / (1.0 + 3.1 * l0)\n+            linSat[o] = sr * inv; linSat[o + 1] = sg * inv; linSat[o + 2] = sb * inv\n+        }\n+\n+        // 平滑亮度包络：头图下方最亮（操作排与列表区），向页底渐暗托住悬浮底栏。\n+        let lTop = 0.028, lMid = 0.064, lBot = 0.033\n+        var targetRow = [Double](repeating: 0, count: h)\n+        for y in 0..<h {\n+            let yr = (Double(y) + 0.5) / k\n+            let toMid = smoothstep(0, heroHeight * 0.5, yr)\n+            let toBot = smoothstep(heroHeight - 180, refW * 2.05, yr)\n+            let upper = lTop + (lMid - lTop) * toMid\n+            var tl = upper + (lBot - upper) * toBot\n+            tl *= (1.0 - 0.24 * (1.0 - smoothstep(40, 250, yr)))\n+            targetRow[y] = tl\n+        }\n+\n+        var lumE = [Double](repeating: 0, count: pixelCount)\n+        for p in 0..<pixelCount {\n+            let o = p * 3\n+            lumE[p] = luminance(linSat[o], linSat[o + 1], linSat[o + 2])\n+        }\n+\n+        let block = 8\n+        let gw = max(8, w / block), gh = max(8, h / block)\n+        var grid = [Double](repeating: 0, count: gw * gh)\n+        for gy in 0..<gh {\n+            let y0 = gy * block, y1 = min(h, y0 + block)\n+            for gx in 0..<gw {\n+                let x0 = gx * block, x1 = min(w, x0 + block)\n+                var s = 0.0\n+                for yy in y0..<y1 { for xx in x0..<x1 { s += lumE[yy * w + xx] } }\n+                grid[gy * gw + gx] = s / Double(max(1, (y1 - y0) * (x1 - x0)))\n+            }\n+        }\n+        let gridBlur = separableBlur(grid, width: gw, height: gh, channels: 1,\n+                                     sigmaX: 0.16 * Double(gw), sigmaY: 0.16 * Double(gw))\n+\n+        var outBytes = [UInt8](repeating: 255, count: pixelCount * 4)\n+        var bR = 0.0, bG = 0.0, bB = 0.0, bN = 0\n+        for y in 0..<h {\n+            let targetL = targetRow[y]\n+            let gyPos = (Double(y) + 0.5) / Double(block) - 0.5\n+            let fy = gyPos - floor(gyPos)\n+            let gyA = min(max(Int(floor(gyPos)), 0), gh - 1), gyB = min(gyA + 1, gh - 1)\n+            for x in 0..<w {\n+                let gxPos = (Double(x) + 0.5) / Double(block) - 0.5\n+                let fx = gxPos - floor(gxPos)\n+                let gxA = min(max(Int(floor(gxPos)), 0), gw - 1), gxB = min(gxA + 1, gw - 1)\n+                let l00 = gridBlur[gyA * gw + gxA], l10 = gridBlur[gyA * gw + gxB]\n+                let l01 = gridBlur[gyB * gw + gxA], l11 = gridBlur[gyB * gw + gxB]\n+                let lSmooth = l00 * (1 - fx) * (1 - fy) + l10 * fx * (1 - fy) + l01 * (1 - fx) * fy + l11 * fx * fy\n+\n+                let idx = y * w + x, o = idx * 3\n+                let r = linSat[o], g = linSat[o + 1], b = linSat[o + 2]\n+                let lum = luminance(r, g, b)\n+                let ratio = (lum + 1e-6) / (lSmooth + 1e-5)\n+                let lNew = targetL * pow(ratio, 0.62)\n+                let lcap = targetL * 2.2\n+                let knee = 0.68 * lcap, span = max(lcap - knee, 1e-5)\n+                let lOut = lNew <= knee ? lNew : knee + span * pow((lNew - knee) / span, 0.42)\n+                let gain = lOut / max(lum, 1e-7)\n+                let sr = linearToSrgb(r * gain), sg = linearToSrgb(g * gain), sb = linearToSrgb(b * gain)\n+                let hash = (idx &* 2654435761) & 1023\n+                let dither = (Double(hash) / 1023.0 - 0.5) * (0.8 / 255.0)\n+                let br = min(255, max(0, Int((Double(sr) + dither) * 255.0 + 0.5)))\n+                let bgc = min(255, max(0, Int((Double(sg) + dither) * 255.0 + 0.5)))\n+                let bb = min(255, max(0, Int((Double(sb) + dither) * 255.0 + 0.5)))\n+                let bo = idx * 4\n+                outBytes[bo] = UInt8(br); outBytes[bo + 1] = UInt8(bgc); outBytes[bo + 2] = UInt8(bb); outBytes[bo + 3] = 255\n+                if y >= Int(Double(h) * 0.9) {\n+                    bR += Double(br) / 255.0; bG += Double(bgc) / 255.0; bB += Double(bb) / 255.0; bN += 1\n+                }\n+            }\n+        }\n+        guard let ctx = outBytes.withUnsafeMutableBytes({ raw -> CGContext? in\n+            guard let base = raw.baseAddress else { return nil }\n+            return CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,\n+                             space: colorSpace,\n+                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)\n+        }), let image = ctx.makeImage() else { return nil }\n+        let n = Double(max(bN, 1))\n+        return (image, (bR / n, bG / n, bB / n))\n+    }\n+}\n+\n+/// 后台生成并按「封面 URL + 页面宽高比」缓存背景变体。\n+actor AMCoverBackdropProvider {\n+    static let shared = AMCoverBackdropProvider()\n+    private let cache = NSCache<NSString, AMBackdropBox>()\n+    private static let variantPhases: [Double] = [0.0, 2.094, 4.189]\n+\n+    private func key(_ url: URL, _ aspect: CGFloat) -> NSString {\n+        NSString(string: \"\\(url.absoluteString)|\\(Int((aspect * 100).rounded()))\")\n
+diff --git a/Sources/Coda/Features/Detail/AMDetailBackdrop.swift b/Sources/Coda/Features/Detail/AMDetailBackdrop.swift
+new file mode 100644
+index 0000000..111415b
+--- /dev/null
++++ b/Sources/Coda/Features/Detail/AMDetailBackdrop.swift
+@@ -0,0 +1,483 @@
++#if os(iOS)
++import SwiftUI
++import UIKit
++
++/// 成品背景：同一张封面的三张低频扭曲变体（交叉淡入淡出＝慢域扭曲）＋ 底部平均色。
++struct AMBackdropResult {
++    let variants: [CGImage]
++    let bottomColor: Color
++}
++
++private final class AMBackdropBox: NSObject {
++    let result: AMBackdropResult
++    init(_ result: AMBackdropResult) { self.result = result }
++}
++
++/// 纯 Swift 渲染器（无 CoreImage 滤镜图、无 UIKit 视图类型）：
++/// 同心放大采样（镜像反射双线性）→ 可分离 sRGB 高斯模糊 → 线性光自适应借色/饱和/亮度压缩
++/// → 平滑亮度包络 → 软膝色调映射 → 亚 LSB 抖动。
++/// 所有几何常数都在参考宽度 1179 的坐标系里求值，竖屏 iPhone 任意宽高比共用同一构图。
++enum AMCoverBackdropEngine {
++    private static let refW: Double = 1179.0
++    private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
++    /// 头图高度占页宽的比例，与 `AMDetailPage` 的头图一致。
++    static let heroRatio: Double = 1.08
++    /// 背景取封面的中段：放大到 1.9 倍页宽，中心落在头图以下可见区的中点。
++    private static let zoomSide: Double = 1.9
++    /// 低频域扭曲幅度（参考坐标）。
++    private static let warpAmplitude: Double = 0.085
++
++    private static let linearToSrgbLUT: [Float] = {
++        (0...16384).map { i in
++            let v = Double(i) / 16384.0
++            let s = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055
++            return Float(s)
++        }
++    }()
++
++    @inline(__always)
++    private static func srgbToLinear(_ v: Double) -> Double {
++        v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
++    }
++
++    @inline(__always)
++    private static func linearToSrgb(_ v: Double) -> Float {
++        let x = v <= 0 ? 0 : (v >= 1 ? 1 : v)
++        let f = x * 16384.0
++        let i = Int(f)
++        if i >= 16384 { return linearToSrgbLUT[16384] }
++        let frac = Float(f - Double(i))
++        let a = linearToSrgbLUT[i]
++        let b = linearToSrgbLUT[i + 1]
++        return a + (b - a) * frac
++    }
++
++    @inline(__always)
++    private static func smoothstep(_ a: Double, _ b: Double, _ x: Double) -> Double {
++        if x <= a { return 0 }
++        if x >= b { return 1 }
++        let t = (x - a) / (b - a)
++        return t * t * (3.0 - 2.0 * t)
++    }
++
++    @inline(__always)
++    private static func luminance(_ r: Double, _ g: Double, _ b: Double) -> Double {
++        0.2126 * r + 0.7152 * g + 0.0722 * b
++    }
++
++    @inline(__always)
++    private static func reflectSampleIndex(_ i: Int, _ size: Int) -> Int {
++        let period = 2 * (size - 1)
++        if period <= 0 { return 0 }
++        let m = ((i % period) + period) % period
++        return m < size ? m : period - m
++    }
++
++    @inline(__always)
++    private static func mirrorConvIndex(_ i: Int, _ size: Int) -> Int {
++        if i < 0 { return -i }
++        if i >= size { return 2 * size - 2 - i }
++        return i
++    }
++
++    private static func gaussianKernel(_ sigma: Double) -> [Double] {
++        let s = max(sigma, 0.01)
++        let radius = max(1, Int(ceil(3.0 * s)))
++        var kernel = [Double](repeating: 0, count: 2 * radius + 1)
++        var sum = 0.0
++        for i in -radius...radius {
++            let v = exp(-0.5 * Double(i * i) / (s * s))
++            kernel[i + radius] = v
++            sum += v
++        }
++        if sum > 0 {
++            for i in 0..<kernel.count { kernel[i] /= sum }
++        }
++        return kernel
++    }
++
++    private static func separableBlur(_ src: [Double], width: Int, height: Int,
++                                      channels: Int, sigmaX: Double, sigmaY: Double) -> [Double] {
++        let kx = gaussianKernel(sigmaX)
++        let ky = gaussianKernel(sigmaY)
++        let rx = kx.count / 2
++        let ry = ky.count / 2
++        var tmp = [Double](repeating: 0, count: src.count)
++        var dst = [Double](repeating: 0, count: src.count)
++
++        var colOffsets = [[Int]](repeating: [], count: width)
++        for x in 0..<width {
++            colOffsets[x] = (-rx...rx).map { mirrorConvIndex(x + $0, width) }
++        }
++        let rowIndices = (0..<height).map { y -> [Int] in
++            (-ry...ry).map { mirrorConvIndex(y + $0, height) }
++        }
++
++        if channels == 3 {
++            let stride = 3
++            for y in 0..<height {
++                let row = y * width * stride
++                for x in 0..<width {
++                    let offsets = colOffsets[x]
++                    var a0 = 0.0, a1 = 0.0, a2 = 0.0
++                    for t in 0..<kx.count {
++                        let base = row + offsets[t] * stride
++                        let w = kx[t]
++                        a0 += src[base] * w
++                        a1 += src[base + 1] * w
++                        a2 += src[base + 2] * w
++                    }
++                    let out = row + x * stride
++                    tmp[out] = a0; tmp[out + 1] = a1; tmp[out + 2] = a2
++                }
++            }
++            for y in 0..<height {
++                let rIdx = rowIndices[y]
++                let outRow = y * width * stride
++                for x in 0..<width {
++                    var a0 = 0.0, a1 = 0.0, a2 = 0.0
++                    for t in 0..<ky.count {
++                        let base = rIdx[t] * width * stride + x * stride
++                        let w = ky[t]
++                        a0 += tmp[base] * w
++                        a1 += tmp[base + 1] * w
++                        a2 += tmp[base + 2] * w
++                    }
++                    let out = outRow + x * stride
++                    dst[out] = a0; dst[out + 1] = a1; dst[out + 2] = a2
++                }
++            }
++        } else {
++            for y in 0..<height {
++                let row = y * width
++                for x in 0..<width {
++                    let offsets = colOffsets[x]
++                    var acc = 0.0
++                    for t in 0..<kx.count { acc += src[row + offsets[t]] * kx[t] }
++                    tmp[row + x] = acc
++                }
++            }
++            for y in 0..<height {
++                let rIdx = rowIndices[y]
++                for x in 0..<width {
++                    var acc = 0.0
++                    for t in 0..<ky.count { acc += tmp[rIdx[t] * width + x] * ky[t] }
++                    dst[y * width + x] = acc
++                }
++            }
++        }
++        return dst
++    }
++
++    /// 渲染一张背景变体。`warpPhase` 只改变低频域扭曲的相位，同一张封面的不同相位
++    /// 之间交叉淡入淡出，就是页面上的「慢域扭曲」。
++    static func render(source cgImage: CGImage, aspect: CGFloat,
++                       warpPhase: Double) -> (image: CGImage, bottom: (Double, Double, Double))? {
++        let safeAspect = Double(min(max(aspect, 1.4), 3.0))
++        let w = 192
++        let h = max(48, Int((Double(w) * safeAspect).rounded()))
++        let k = Double(w) / refW
++
++        let srcSide = 256
++        var srcBytes = [UInt8](repeating: 0, count: srcSide * srcSide * 4)
++        guard let srcCtx = srcBytes.withUnsafeMutableBytes({ raw -> CGContext? in
++            guard let base = raw.baseAddress else { return nil }
++            return CGContext(data: base, width: srcSide, height: srcSide,
++                             bitsPerComponent: 8, bytesPerRow: srcSide * 4,
++                             space: colorSpace,
++                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
++        }) else { return nil }
++        srcCtx.interpolationQuality = .high
++        srcCtx.draw(cgImage, in: CGRect(x: 0, y: 0, width: srcSide, height: srcSide))
++
++        let heroHeight = heroRatio * refW
++        let pageHeight = safeAspect * refW
++        let side = zoomSide * refW
++        let leftX = refW * 0.5 - side * 0.5
++        let topY = (heroHeight + pageHeight) * 0.5 - side * 0.5
++        let warp = warpAmplitude * refW
++        let twoPi = 2.0 * Double.pi
++
++        var sampled = [Double](repeating: 0, count: w * h * 3)
++        for y in 0..<h {
++            let v = (Double(y) + 0.5) / Double(h)
++            let yr = (Double(y) + 0.5) / k
++            for x in 0..<w {
++                let u = (Double(x) + 0.5) / Double(w)
++                let xr = (Double(x) + 0.5) / k
++                let dx = warp * (sin(twoPi * (v * 1.15 + u * 0.35) + warpPhase)
++                                + 0.5 * sin(twoPi * (v * 2.3 - u * 0.6) + warpPhase * 1.7))
++                let dy = warp * (cos(twoPi * (u * 0.9 - v * 0.4) + warpPhase * 1.3)
++                                + 0.5 * cos(twoPi * (u * 1.9 + v * 0.7) + warpPhase * 2.1))
++                let sx = (xr + dx - leftX) * Double(srcSide) / side
++                let sy = (yr + dy - topY) * Double(srcSide) / side
++                let x0 = Int(sx.rounded(.down))
++                let y0 = Int(sy.rounded(.down))
++                let fx = sx - Double(x0)
++                let fy = sy - Double(y0)
++                let row0 = reflectSampleIndex(y0, srcSide) * srcSide
++                let row1 = reflectSampleIndex(y0 + 1, srcSide) * srcSide
++                let col0 = reflectSampleIndex(x0, srcSide)
++                let col1 = reflectSampleIndex(x0 + 1, srcSide)
++                let p00 = (row0 + col0) * 4, p10 = (row0 + col1) * 4
++                let p01 = (row1 + col0) * 4, p11 = (row1 + col1) * 4
++                let w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy)
++                let w01 = (1 - fx) * fy, w11 = fx * fy
++                let o = (y * w + x) * 3
++                for c in 0..<3 {
++                    sampled[o + c] = (Double(srcBytes[p00 + c]) * w00 + Double(srcBytes[p10 + c]) * w10
++                                    + Double(srcBytes[p01 + c]) * w01 + Double(srcBytes[p11 + c]) * w11) / 255.0
++                }
++            }
++        }
++
++        let blurred = separableBlur(sampled, width: w, height: h, channels: 3,
++                                    sigmaX: 0.110 * Double(w), sigmaY: 0.135 * Double(w))
++
++        let pixelCount = w * h
++        var lin = [Double](repeating: 0, count: pixelCount * 3)
++        var sumR = 0.0, sumG = 0.0, sumB = 0.0
++        for p in 0..<pixelCount {
++            let o = p * 3
++            let r = srgbToLinear(blurred[o]), g = srgbToLinear(blurred[o + 1]), b = srgbToLinear(blurred[o + 2])
++            lin[o] = r; lin[o + 1] = g; lin[o + 2] = b
++            sumR += r; sumG += g; sumB += b
++        }
++        let nD = Double(max(pixelCount, 1))
++        let fR = sumR / nD, fG = sumG / nD, fB = sumB / nD
++        // 锚定色相方向：场均值加饱和。
++        let fL = luminance(fR, fG, fB)
++        let aR = max(fL + 1.5 * (fR - fL), 0.0)
++        let aG = max(fL + 1.5 * (fG - fL), 0.0)
++        let aB = max(fL + 1.5 * (fB - fL), 0.0)
++        let aDirL = max(luminance(aR, aG, aB), 1e-6)
++        let aDir = (aR / aDirL, aG / aDirL, aB / aDirL)
++
++        var linSat = [Double](repeating: 0, count: pixelCount * 3)
++        for p in 0..<pixelCount {
++            let o = p * 3
++            let r = lin[o], g = lin[o + 1], b = lin[o + 2]
++            let mx = max(r, max(g, b)), mn = min(r, min(g, b))
++            let satScore = mx > 0 ? (mx - mn) / (mx + 1e-6) : 0
++            // 低饱和灰黑区向封面主色方向借色，鲜艳区保持自己的色相。
++            let t = smoothstep(0.14, 0.48, satScore)
++            let localW = 0.12 + (0.92 - 0.12) * t
++            let lum = max(luminance(r, g, b), 1e-6)
++            let dR = localW * (r / lum) + (1.0 - localW) * aDir.0
++            let dG = localW * (g / lum) + (1.0 - localW) * aDir.1
++            let dB = localW * (b / lum) + (1.0 - localW) * aDir.2
++            let norm = max(luminance(dR, dG, dB), 1e-5)
++            let mr = dR / norm * lum, mg = dG / norm * lum, mb = dB / norm * lum
++            let lm = luminance(mr, mg, mb)
++            let sr = max(lm + 1.28 * (mr - lm), 0)
++            let sg = max(lm + 1.28 * (mg - lm), 0)
++            let sb = max(lm + 1.28 * (mb - lm), 0)
++            let l0 = luminance(sr, sg, sb) + 1e-6
++            let inv = 1.0 / (1.0 + 3.1 * l0)
++            linSat[o] = sr * inv; linSat[o + 1] = sg * inv; linSat[o + 2] = sb * inv
++        }
++
++        // 平滑亮度包络：头图下方最亮（操作排与列表区），向页底渐暗托住悬浮底栏。
++        let lTop = 0.028, lMid = 0.064, lBot = 0.033
++        var targetRow = [Double](repeating: 0, count: h)
++        for y in 0..<h {
++            let yr = (Double(y) + 0.5) / k
++            let toMid = smoothstep(0, heroHeight * 0.5, yr)
++            let toBot = smoothstep(heroHeight - 180, refW * 2.05, yr)
++            let upper = lTop + (lMid - lTop) * toMid
++            var tl = upper + (lBot - upper) * toBot
++            tl *= (1.0 - 0.24 * (1.0 - smoothstep(40, 250, yr)))
++            targetRow[y] = tl
++        }
++
++        var lumE = [Double](repeating: 0, count: pixelCount)
++        for p in 0..<pixelCount {
++            let o = p * 3
++            lumE[p] = luminance(linSat[o], linSat[o + 1], linSat[o + 2])
++        }
++
++        let block = 8
++        let gw = max(8, w / block), gh = max(8, h / block)
++        var grid = [Double](repeating: 0, count: gw * gh)
++        for gy in 0..<gh {
++            let y0 = gy * block, y1 = min(h, y0 + block)
++            for gx in 0..<gw {
++                let x0 = gx * block, x1 = min(w, x0 + block)
++                var s = 0.0
++                for yy in y0..<y1 { for xx in x0..<x1 { s += lumE[yy * w + xx] } }
++                grid[gy * gw + gx] = s / Double(max(1, (y1 - y0) * (x1 - x0)))
++            }
++        }
++        let gridBlur = separableBlur(grid, width: gw, height: gh, channels: 1,
++                                     sigmaX: 0.16 * Double(gw), sigmaY: 0.16 * Double(gw))
++
++        var outBytes = [UInt8](repeating: 255, count: pixelCount * 4)
++        var bR = 0.0, bG = 0.0, bB = 0.0, bN = 0
++        for y in 0..<h {
++            let targetL = targetRow[y]
++            let gyPos = (Double(y) + 0.5) / Double(block) - 0.5
++            let fy = gyPos - floor(gyPos)
++            let gyA = min(max(Int(floor(gyPos)), 0), gh - 1), gyB = min(gyA + 1, gh - 1)
++            for x in 0..<w {
++                let gxPos = (Double(x) + 0.5) / Double(block) - 0.5
++                let fx = gxPos - floor(gxPos)
++                let gxA = min(max(Int(floor(gxPos)), 0), gw - 1), gxB = min(gxA + 1, gw - 1)
++                let l00 = gridBlur[gyA * gw + gxA], l10 = gridBlur[gyA * gw + gxB]
++                let l01 = gridBlur[gyB * gw + gxA], l11 = gridBlur[gyB * gw + gxB]
++                let lSmooth = l00 * (1 - fx) * (1 - fy) + l10 * fx * (1 - fy) + l01 * (1 - fx) * fy + l11 * fx * fy
++
++                let idx = y * w + x, o = idx * 3
++                let r = linSat[o], g = linSat[o + 1], b = linSat[o + 2]
++                let lum = luminance(r, g, b)
++                let ratio = (lum + 1e-6) / (lSmooth + 1e-5)
++                let lNew = targetL * pow(ratio, 0.62)
++                let lcap = targetL * 2.2
++                let knee = 0.68 * lcap, span = max(lcap - knee, 1e-5)
++                let lOut = lNew <= knee ? lNew : knee + span * pow((lNew - knee) / span, 0.42)
++                let gain = lOut / max(lum, 1e-7)
++                let sr = linearToSrgb(r * gain), sg = linearToSrgb(g * gain), sb = linearToSrgb(b * gain)
++                let hash = (idx &* 2654435761) & 1023
++                let dither = (Double(hash) / 1023.0 - 0.5) * (0.8 / 255.0)
++                let br = min(255, max(0, Int((Double(sr) + dither) * 255.0 + 0.5)))
++                let bgc = min(255, max(0, Int((Double(sg) + dither) * 255.0 + 0.5)))
++                let bb = min(255, max(0, Int((Double(sb) + dither) * 255.0 + 0.5)))
++                let bo = idx * 4
++                outBytes[bo] = UInt8(br); outBytes[bo + 1] = UInt8(bgc); outBytes[bo + 2] = UInt8(bb); outBytes[bo + 3] = 255
++                if y >= Int(Double(h) * 0.9) {
++                    bR += Double(br) / 255.0; bG += Double(bgc) / 255.0; bB += Double(bb) / 255.0; bN += 1
++                }
++            }
++        }
++        guard let ctx = outBytes.withUnsafeMutableBytes({ raw -> CGContext? in
++            guard let base = raw.baseAddress else { return nil }
++            return CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
++                             space: colorSpace,
++                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
++        }), let image = ctx.makeImage() else { return nil }
++        let n = Double(max(bN, 1))
++        return (image, (bR / n, bG / n, bB / n))
++    }
++}
++
++/// 后台生成并按「封面 URL + 页面宽高比」缓存背景变体。
++actor AMCoverBackdropProvider {
++    static let shared = AMCoverBackdropProvider()
++    private let cache = NSCache<NSString, AMBackdropBox>()
++    private static let variantPhases: [Double] = [0.0, 2.094, 4.189]
++
++    private func key(_ url: URL, _ aspect: CGFloat) -> NSString {
++        NSString(string: "\(url.absoluteString)|\(Int((aspect * 100).rounded()))")
