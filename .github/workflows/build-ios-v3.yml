@@ -111,7 +111,23 @@ jobs:
           git apply --whitespace=nowarn "$CLEAN05_PATCH"
           echo "Applied clean-05-declutter.patch cleanly (SHA256 verified)."
 
-          cat "$CLEAN01_PATCH" "$CLEAN02_PATCH" "$CLEAN03_PATCH" "$CLEAN04_PATCH" "$CLEAN05_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean-full.patch"
+          CLEAN06_PATCH="$RUNNER_TEMP/clean-06-final-night.patch"
+          cat "$GITHUB_WORKSPACE/patches/clean-06-final-night.part-aa" \
+              "$GITHUB_WORKSPACE/patches/clean-06-final-night.part-ab" \
+              "$GITHUB_WORKSPACE/patches/clean-06-final-night.part-ac" \
+              "$GITHUB_WORKSPACE/patches/clean-06-final-night.part-ad" > "$CLEAN06_PATCH"
+          test -s "$CLEAN06_PATCH"
+          CLEAN06_SHA="1264ea278c18f3c9fbe55f7d9de160474641cbb73c59e6061946413bfa174077"
+          if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$CLEAN06_SHA" "$CLEAN06_PATCH" | sha256sum -c -
+          else
+            printf '%s  %s\n' "$CLEAN06_SHA" "$CLEAN06_PATCH" | shasum -a 256 -c -
+          fi
+          git apply --check --whitespace=nowarn "$CLEAN06_PATCH"
+          git apply --whitespace=nowarn "$CLEAN06_PATCH"
+          echo "Applied clean-06-final-night.patch cleanly (SHA256 verified)."
+
+          cat "$CLEAN01_PATCH" "$CLEAN02_PATCH" "$CLEAN03_PATCH" "$CLEAN04_PATCH" "$CLEAN05_PATCH" "$CLEAN06_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean-full.patch"
           echo "SOURCE_DIR=$RUNNER_TEMP/work/src" >> "$GITHUB_ENV"
 
       - name: Build unsigned iOS app (Release)
