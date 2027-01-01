@@ -82,7 +82,7 @@ index 0000000..d266d5c
 +    }
 +
 +    static func formEscape(_ string: String) -> String {
-+        let allowed = Set(Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789*-_.'.utf8))
++        let allowed = Set(Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789*-_.".utf8))
 +        var out = ""
 +        for byte in Array(string.utf8) {
 +            if byte == 32 {
