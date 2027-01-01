@@ -1,10 +1,10 @@
 # Build Status
 
-- state: RUNNING (V3 CLEAN): xcodebuild succeeded! Packaging and uploading IPA...
+- state: SUCCESS (V3 CLEAN): unsigned IPA uploaded to pre-release tag ios-v3-clean-dev -> Coda-iOS-0.1.8-v3-clean.ipa
 - run_id: 53157669501
 - run_number: 10
 - commit: 7a07bb3f130f2e141b0627087e0db9e673a0a1a5
-- updated_utc: 2027-01-01T15:45:21Z
+- updated_utc: 2027-01-01T15:45:31Z
 - run_url: https://github.com/mow912026-afk/coda-ios-motion/actions/runs/53157669501
 
 ## Compile errors (first 60)
