@@ -1,4 +1,0 @@
-PROBE-1 line1
-quote: "hi" and 'single'
-backslash: \n and \(x) and \\
-line4 tail
