@@ -2,11 +2,24 @@
 
 任何模型（豆包、千问、Codex 等）接手本仓库的 Coda iOS 定制开发前，**先完整读完本文件**。本文件优先级高于你凭通用 SwiftUI 习惯形成的默认写法。
 
-> **⚠️ 最新决策（2027-01-01 16:45，覆盖下文一切代次/基线说明）：包1 Build17 已被主人真机推翻（旧 Build13 覆盖层与新 AM 元素叠加→按钮/UI 重叠，观感不足 50%）。主人令干净重基：基线改纯上游 `1e8deb6`（0.1.7 (102)），不叠 Build13 full.patch、不复用 `Build14工作/tree`；下文"下一补丁 fix-round-13 / 基于 Build14 基线"作废。新窗口从干净上游重做 AM 版式＋B 呼吸背景＋AM 动态封面；好引擎（放大封面背景引擎参考 `留档/Build13/…full.patch` 移植、AM 动效管线 `MotionCoverStore` 本就在上游）作为干净新组件重加，旧沉浸/封面流/旧迷你条覆盖层一律不带。手机仍 Build17，新窗口第一步放回干净基线。详见 Mac `~/Doubao/Coda定制/当前状态.md`「收尾与干净重基交接」。红线不变。**
+> **⚠️ 最新状态（2027-01-01 17:55，覆盖下文一切代次/基线说明）：干净重基已完成并出包装机——Build18 = `0.1.8 (2)`**（分支 `ios-v3-clean`，配方 `.github/workflows/build-ios-v3.yml` + `patches/clean-01-am-detail.patch` + `patches/clean-02-am-detail-fix.patch`，CI run #2 / run_id `53119917794` SUCCESS）。2027-01-01 17:49 Sideloadly 同 Bundle 保数据覆盖进「可待因」（续签库 id=25），`验收.sh` 17:51 退出码 0（14 通过 / 0 失败 / 0 未验）。**主人真机视觉验收待反馈**（AM 版式 / B 呼吸背景 / AM 动态封面梯队 / 歌单去心封面+心徽章 / 旧覆盖层确已消失 / 播放页动效未动）。配方细节见下文「v3 干净重基配方」。
+>
+> **决策由来（2027-01-01 16:45）**：包1 Build17 被主人真机推翻（旧 Build13 覆盖层与新 AM 元素叠加→按钮/UI 重叠，观感不足 50%）。主人令干净重基：基线＝纯上游 `1e8deb6`（0.1.7 (102)），不叠 Build13 full.patch、不复用 `Build14工作/tree`，旧 `fix-round-N` 链在干净重基下作废；好引擎（放大封面背景引擎、AM 动效管线 `MotionCoverStore` 本就在上游）作为干净新组件重加，旧沉浸头图/封面流/旧迷你条覆盖层一律不带；播放页满屏动效＝上游原版自带，天然保留未动。详见 Mac `~/Doubao/Coda定制/当前状态.md`。红线不变。**
 
 ## 1. 仓库性质与精确基线（改错基线 = 白干）
 
 - 本仓库 `mow912026-afk/coda-ios-motion` 是**配方仓库**（存 `.github/workflows/build-ios-v2.yml`、`patches/`、`scripts/`），**不是完整源码树**。
+- **当前有效配方＝v3 干净重基（分支 `ios-v3-clean`），不是下面这套 v2 叠补丁链**；下面「CI 编译的源码树是这样叠出来的」与各 Build 10～14 指纹仅作历史备查，**不要再照它出包**。v3 细节：
+  - 基线＝纯上游 `1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c`（857 文件，`content_digest = 1eb870c6ee7f465c289da81b697c2ec01a9f677338e56ac182ad4bc6c7b90a00`），**不叠** `01-v2-motion.patch` 与任何 `fix-round-N`。
+  - 补丁只有两段（远端 `patches/`，均已 verify-remote 逐字节 PASS）：
+    - `clean-01-am-detail.patch` ＝ `clean-01-am-detail.part-aa|ab|ac|ad` 四段拼接（68,164 B / 1,539 行，sha256 `512777ab9b95d9f4f2bca86d04ae843a83255a462b1dc00793d4f9cf4ee22b6c`）。3 新增：`Sources/Coda/Features/Detail/AMDetailBackdrop.swift`（B 呼吸背景引擎 `AMCoverBackdropEngine.render` ＋ `actor AMCoverBackdropProvider` ＋ `AMBreathingBackdrop`）、`AMDetailHeroMedia.swift`（静音循环 mp4 / 静态兜底 ＋ 慢缩放）、`AMDetailPage.swift`（`AMDetailChrome` token、`openSearchTab` 环境键、`AMWindowInsets`、`AMDetailPage<More, Rows>` 外框）；4 修改：`AlbumDetailView.swift`、`PlaylistDetailView.swift`（`@ViewBuilder` 路由 phone 走 `amContent`）、`IOSMainWindow.swift`（`amChrome.isActive` 时不挂封面流/横屏条、关 `MiniPlayerAccessoryModifier`、隐藏标签栏、注入 `openSearchTab`）、`Shared/TrackList.swift`（`amDetailRows` 环境键、纯序号无缩略图、行尾「…」菜单）。**iPhone 实际走 `IOSMainWindow`（被推翻的 Build14 只改 `MainWindow.swift`，所以必须落在这条路径）。**
+    - `clean-02-am-detail-fix.patch`（2,611 B / 49 行，sha256 `7ed2709d3d06ace435722c140768102aea37d0d3c69d0cab9680037c81832add`）：泛型视图里不能放 static stored properties（CI run #1 报 `AMDetailPage.swift:80/82: static stored properties not supported in generic types`），改文件级 `private enum AMDetailMetrics { static let scrollSpace = "am.detail.scroll"; static let bottomBarHeight: CGFloat = 64 }`，3 处 `Self.` → `AMDetailMetrics.`。
+  - 叠两补丁后 860 文件 `content_digest = 56bac6012b9051cec84a6087e509d78c2576f624c1cafddf1eface815139a096`、`git write-tree = 240c7541d4a3fd57587ad6d77f5bbe9af7d9c6a2`（本地干净树 `~/Doubao/Coda定制/Clean1工作/tree` 与远端补丁完全一致）。
+  - 工作流 `.github/workflows/build-ios-v3.yml`（7,944 B，sha256 `75d0c68a2443723458b374be836aec28b5bd056fdc6f6b1ea1e9d2787ab97a74`）：`name: build-ios-v3-clean`、`on: push: branches: [ios-v3-clean]` ＋ `workflow_dispatch`、`runs-on: macos-26`、`timeout-minutes: 45`、`DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer`、`UPSTREAM_SHA=1e8deb6…`、`RELEASE_TAG: ios-v3-clean-dev`（独立 tag，**不顶掉** `ios-v2.1-dev`）、`MARKETING_VERSION=0.1.8`、`CURRENT_PROJECT_VERSION=${{ github.run_number }}`；补丁变量 `CLEAN01_PATCH`/`CLEAN01_SHA`（四段拼接后校验）＋ `CLEAN02_PATCH`/`CLEAN02_SHA`，`full.patch = cat "$CLEAN01_PATCH" "$CLEAN02_PATCH"`。
+  - 产物名：`Coda-iOS-0.1.8-v3-clean.ipa` / `Coda-iOS-0.1.8-v3-clean-full.patch`。CI run #2（run_id `53119917794`，run_number=2）SUCCESS，head commit `a535361167520ab04c93e7e991fdaeca7612ea94`；run #1（`53119049873`）因泛型静态属性编译失败，已由 clean-02 修掉。**没有 `workflow_dispatch` 连接器工具，CI 只能靠 push 触发。**
+  - 预检脚本：`~/Doubao/Coda定制/工具/preflight-clean.sh`（解析 workflow 的 `CLEAN<N>_PATCH`/`CLEAN<N>_SHA`，支持分段拼接；默认配方目录 `~/Doubao/Coda定制/Clean1工作/配方`，可加 `--upstream-tarball`）。本地干净树与补丁原件：`~/Doubao/Coda定制/Clean1工作/tree`、`~/Doubao/Coda定制/Clean1工作/配方/`。
+  - 装机/续签：2027-01-01 17:49 Sideloadly 同 Bundle `wow.caicai.coda.KS6T3K35U8` 保数据覆盖进「可待因」（未删 App、`Advanced Options=0`、`AutoRefresh=1`），续签库唯一有效 Coda 记录 `id=25`（`version=0.1.8`、`one_off=0`、`known_ttl=7`、`refresh_at_hours=96`、`last_error=''`、`failures_count=0`、`last_updated=2027-01-01 17:49:17`），缓存包 `55d864a23888ca7c93e78086edb4cf2c.ipa`（11,387,024 B）与留档 `留档/Build18/` IPA 同一 MD5；`devicectl` 实测手机仅 1 个 Coda `0.1.8 (2)`；`验收.sh` 17:51 退出码 0（14 通过 / 0 失败 / 0 未验）。粗算续签窗口 2027-01-05 17:49、到期 2027-01-08 17:49。装机前的 `id=24`（上游原版 0.1.7）已被 Sideloadly 标记删除。
+  - 版本号注意：手机此前是 `0.1.7 (102)`，本包 `0.1.8 (2)` build 号下降；侧载同 Bundle 覆盖允许（已实测通过）。
 - CI 编译的源码树是这样叠出来的（不可跳步、不可乱序）：
   1. 上游 `Wow-CaiCai/Coda` 固定 commit `1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c`（tar.gz 解压后 `git init -q`）。
   2. 先打 `patches/01-v2-motion.patch`（sha256 `91227f699aa68bebdb6306daf9776f71e0b5a4c811f7ecc299e469402dc7f13b`）。
@@ -26,7 +39,7 @@
   - `content_digest`：`3c5b61389ad6b54602a0c22182618df43af3be78c30f1fa74e1a7a153d51d906`
   - `git write-tree`：`1b617f035deedf24fd12a39a4a2c0c51c4608d7e`
   - 对应源码内容 = Build 11 装机版 `0.1.8 (13)`（专辑页 A 方案，触发 commit `6a028f1d25dc0828d6cd41ef9fc09c9089cf5005`，CI run `52965804533` / `run_number=13` SUCCESS）。
-  - **注意两个编号别混**：留档目录/文件名里的 `Build` 是**定制代次**，而 `CFBundleVersion` / `EXPECTED_IOS_BUILD` 是包内 build 号 = `run_number`（Build 12 代次 12、包内 build 号 14；Build 11 代次 11、包内 build 号 13；Build 10 代次 10、包内 build 号 12；Build 14 代次 14、包内 build 号 17）。
+  - **注意两个编号别混**：留档目录/文件名里的 `Build` 是**定制代次**，而 `CFBundleVersion` / `EXPECTED_IOS_BUILD` 是包内 build 号 = `run_number`（Build 12 代次 12、包内 build 号 14；Build 11 代次 11、包内 build 号 13；Build 10 代次 10、包内 build 号 12；Build 14 代次 14、包内 build 号 17；**Build 18 代次 18、包内 build 号 2**——v3 干净链的 run_number 从分支新建起算）。
 - Build 12 配方指纹（在 Build 11 基线上叠加 `patches/fix-round-10.patch` 后，`preflight.sh` 与 CI Fetch 步骤实测一致）：
   - `patches/fix-round-10.patch`：47,028 B，sha256 `455bd0ee21db4ff5384a26ddd5c9096fd99068b5976115c764fb9fa54036bf8d`。
   - 叠加后源码树 `content_digest`：`109c8e31a625d5c87e26a7333a9955f4e59d01b1b910ecf82a70efb04dc80c52`（868 文件）。
@@ -49,10 +62,13 @@
    - 干净重基需把 workflow 基线改回纯上游（去掉 Build13/Build14 叠补丁链）或新建干净配方；照 `FIX<N>_PATCH` 格式接入新干净补丁（变量名正则 `([A-Z0-9]+)_SHA` / `FIX([A-Z0-9]+)_PATCH`，不带下划线），并接进 sha256 校验串、`git apply`、`cat ... > full.patch` 及 `RELEASE_NOTES`。
    - `MARKETING_VERSION` 目前写死 `0.1.8`，要升版本（如 `0.1.9`）需显式改这里。`CURRENT_PROJECT_VERSION=${{ github.run_number }}`：**失败跑掉的 CI 也会消耗 `run_number`**（所以 Build 10 是 `(12)` 而非 `(11)`、Build 14 代次是 `(17)` 而非 `(16)`），构建号跳号属正常，验收时以 `~/Doubao/Coda定制/expected.env` 里记录的实际预期值为准。
    - 更新 `RELEASE_NOTES` 文案；触发 CI 靠推不带 `[skip ci]` 的 `ci/*trigger*.txt` 提交。
+   - **v3 干净配方已建好**：`.github/workflows/build-ios-v3.yml`（分支 `ios-v3-clean`）。**不要再在 `build-ios-v2.yml` 上叠 `fix-round-N`**；v3 出新包就照 `CLEAN<N>_PATCH`/`CLEAN<N>_SHA` 格式在 v3 工作流里加新干净补丁（变量名不带下划线），并接进 sha256 校验串、`git apply`、`cat ... > full.patch` 与 `RELEASE_NOTES`。
 4. **推送与远端逐字节核对（防手拼 JSON 换行手误）**：
    - 第一步用 GitHub OAuth 连接器 `push_files` 推补丁和 workflow，commit message **必须含 `[skip ci]`**（绝不触发编译）。
    - 第二步立刻运行 `bash scripts/verify-remote.sh <新commit_sha> <本地文件> <仓库路径> [...]`（Mac 本地副本在 `~/Doubao/Coda定制/工具/verify-remote.sh`），从 `raw.githubusercontent.com` 按 commit SHA 拉取并 `cmp` 逐字节比对。**全部 `VERIFY REMOTE PASS` 才准进行第三步**；不一致先查清原因，绝不硬推触发 CI。
    - `push_files` 实战经验（Build 11 踩过）：外层 `owner`/`repo`/`branch`/`message` 先写全；30 KB 以上大补丁偶发在字符串中途截断，半截补丁会产生只含前几行的提交——只要带 `[skip ci]` 就不会触发 CI（GitHub Actions 公开 API 实测零新增 run），但**必须重推完整内容直到 `verify-remote.sh` `cmp` PASS 后**才准推触发提交。
+   - **`push_files` 的 `content` 不做 JSON 反转义（v3 踩过，务必照做）**：按 JSON 习惯写的 `\n`、`\"`、`\\` 会**原样落盘成字面两字符**（v3 首次推送曾把两个文件变成「一整行 ＋ 字面 `\n`」，verify-remote FAIL）。**必须写真实换行、原始引号、原始反斜杠**，落盘才逐字节一致；用探针文件验证一次即可确认（探针用完 `delete_file` 清掉）。
+   - 补丁里原文件是空行的，`git diff` 生成的上下文行是**单个空格**，必须原样保留（v3 的 part-ac 4 处、part-ad 11 处、clean-02 2 处均按此推成）。
 5. **查 CI 结果与永久留档**：
    - 读 `build-status` 分支的 `BUILD_STATUS.md` 确认 `state: SUCCESS` 与 `run_id`、`commit`、`run_number`。**防坑**：按分支名拉 `raw.githubusercontent.com/.../build-status/BUILD_STATUS.md` 有 **5 分钟 CDN 缓存**（会拿到十几分钟前的旧 RUNNING），且匿名 `api.github.com` 每 IP 仅 60 次/小时易限流——先用 OAuth `list_commits`（`sha="build-status"`, `since=<UTC时间>`）查最新提交 SHA，再用 `curl https://raw.githubusercontent.com/<owner>/<repo>/<commit_sha>/BUILD_STATUS.md` 按**不可变 commit SHA** 拉取并本地 `sed` 截取前 8 行（不要把 38KB 全文读进上下文）。
    - **release tag `ios-v2.1-dev` 是滚动 `--clobber` 覆盖的**：下一次成功构建会顶掉原链接里的 IPA 和 full.patch！所以编译一成功，**必须立即**下载 IPA、full.patch、`xcodebuild.log` 落到 Mac 固定目录 `~/Doubao/Coda定制/留档/Build<N>/`，配齐 5 件套（IPA、`Coda-iOS-<ver>-Build<N>-full.patch`、`xcodebuild.log.gz`、`SHA256SUMS.txt`、`说明.txt`），跑 `shasum -a 256 -c SHA256SUMS.txt` 复验。Build 9/10 的旧留档在 `new-chat-10` / `new-chat-12` 目录，保留不动（索引见 `~/Doubao/Coda定制/留档/留档索引.md`）。
@@ -88,7 +104,7 @@
 - **装后验收统一跑 `~/Doubao/Coda定制/验收.sh`**：
   - 它会查续签库只读记录、缓存 IPA 与留档一致性、`devicectl` 手机端仅 1 个 Coda 且版本号正确、Mac `/Applications/Coda.app` 未动、Sideloadly GUI 与 daemon 在跑，并复验留档 `SHA256SUMS.txt`。
   - `devicectl` 手机状态实测有 `available (paired)`、`connected`（已连上、隧道建立中）和 `unavailable`。前两种都应直接发 `device info apps` 查询（自动重试，CoreDevice 会自动拉起隧道）；只有重试后仍未拿到真实列表才标 **未验**，拿到真实列表后版本/数量/Bundle ID 不符才判 **失败**。`验收.sh` 退出码：`0`=全过、`1`=有硬失败、`2`=无硬失败但有未验项（退出码 2 不算全过）。手机未连接时**严禁为了补这条检查去重装 App**，等手机在线后重跑补上即可。
-- **自动续签前提与既有隐患**：需 Mac 不睡眠 + Sideloadly GUI 与 daemon 都在跑 + 手机同 Wi-Fi 或 USB + Apple ID 会话有效。既有隐患：`option-no-daemon-autorun=1`（Mac 重启后 daemon 自动拉起未实测）。**当前装机 Build 17**（`0.1.8 (17)`，已被推翻、待干净重基替换）续签库唯一非删除 Coda 记录为 `id=23`（`version=0.1.8`，`last_updated=2027-01-01 16:26:34.581528+08:00`；`one_off=0`、`known_ttl=7`、`refresh_at_hours=96`、`last_error=''`、`failures_count=0`），续签缓存包 `6a9b2269756fd5a55465637cebb12504.ipa`（11,760,661 B）与 Build 17 留档 IPA 一致；粗算约 **2027-01-05 16:26 CST 开续签窗口、2027-01-08 16:26 CST 到期**（以 daemon 实际刷新为准）。
+- **自动续签前提与既有隐患**：需 Mac 不睡眠 + Sideloadly GUI 与 daemon 都在跑 + 手机同 Wi-Fi 或 USB + Apple ID 会话有效。既有隐患：`option-no-daemon-autorun=1`（Mac 重启后 daemon 自动拉起未实测）。**当前装机 Build 18**（干净重基新包 `0.1.8 (2)`，2027-01-01 17:49 装进「可待因」）续签库唯一非删除 Coda 记录为 `id=25`（`version=0.1.8`，`last_updated=2027-01-01 17:49:17.243344+08:00`；`one_off=0`、`known_ttl=7`、`refresh_at_hours=96`、`last_error=''`、`failures_count=0`），续签缓存包 `55d864a23888ca7c93e78086edb4cf2c.ipa`（11,387,024 B）与 Build 18 留档 IPA 一致；粗算约 **2027-01-05 17:49 CST 开续签窗口、2027-01-08 17:49 CST 到期**（以 daemon 实际刷新为准）。装机前的 `id=24`（上游原版 0.1.7）已被 Sideloadly 标记删除。
 
 ## 5. 多模型（含千问）协作与记忆约定
 
