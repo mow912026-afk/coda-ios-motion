@@ -1,0 +1,1040 @@
+diff --git a/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift b/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift
+index 73b6c57..0ec6052 100644
+--- a/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift
++++ b/Sources/Coda/Core/API/Shared/AMLLLyricsAPI.swift
+@@ -6,6 +6,81 @@ import Foundation
+ 
+ enum AMLLLyricsAPI {
+     /// Folders of the database, each named by one platform's song id.
++    /// Candidates strictly from AMLL's Apple Music folder (`am-lyrics/<amID>.ttml`).
++    /// Unlike `candidates(for:)` this never returns `ncm-lyrics` or `qq-lyrics`
++    /// copies, so a "has translation" hit here really is an Apple Music TTML.
++    static func appleMusicCandidates(for track: Track) async throws -> [LyricsCandidate] {
++        try Task.checkCancellation()
++        let index = await AMLLLyricsIndex.shared.entries()
++
++        let neteaseID = track.provider == .netease && track.id > 0 ? String(track.id) : nil
++        let qqMid: String? = {
++            if let mid = track.platformSong?.qq?.mid, !mid.isEmpty { return mid }
++            guard track.provider == .qq, let song = track.platformSong else { return nil }
++            let raw = song.reference.pluginData?["qqMid"]?.string ?? song.platformHandle
++            return raw.isEmpty ? nil : raw
++        }()
++
++        var directIDs: [String] = []
++        var searchedIDs: [String] = []
++        var seenIDs = Set<String>()
++        func append(_ id: String, to list: inout [String]) {
++            guard !id.isEmpty, seenIDs.insert(id).inserted else { return }
++            list.append(id)
++        }
++
++        if let index {
++            for entry in index {
++                let byNCM = neteaseID.map { entry.ncmMusicIDs.contains($0) } ?? false
++                let byQQ = qqMid.map { entry.qqMusicIDs.contains($0) } ?? false
++                guard byNCM || byQQ else { continue }
++                for id in entry.appleMusicIDs { append(id, to: &directIDs) }
++            }
++            let pool = index.filter { !$0.appleMusicIDs.isEmpty }
++            let matches = await AlternativeLyricsAPI.rankedHits(pool, track: track) { entry in
++                (entry.musicNames.first ?? "", entry.artists, entry.album, nil)
++            }
++            for entry in matches.prefix(4) {
++                for id in entry.appleMusicIDs { append(id, to: &searchedIDs) }
++            }
++        }
++
++        // Fetch candidates concurrently; each TTML itself races all file mirrors.
++        // Hand all valid matches to the tier filter, which picks ones with a real
++        // translation first instead of letting a translation-less first ID hide
++        // later translated ones.
++        let jobs: [(String, Bool)] = directIDs.prefix(5).map { ($0, true) }
++            + searchedIDs.prefix(3).map { ($0, false) }
++        guard !jobs.isEmpty else { return [] }
++        let fetched: [[LyricsCandidate]] = await withTaskGroup(of: [LyricsCandidate]?.self, returning: [[LyricsCandidate]].self) { group in
++            for job in jobs {
++                group.addTask {
++                    let (id, byID) = job
++                    let path = Folder.appleMusic.rawValue + "/\(id).ttml"
++                    guard let ttml = try? await file(path: path),
++                          let found = candidate(ttml: ttml, id: id, track: track, matchedByID: byID)
++                    else { return nil }
++                    let wrapped: [LyricsCandidate]? = [found]
++                    return wrapped
++                }
++            }
++            var all: [[LyricsCandidate]] = []
++            for await item in group {
++                if let item { all.append(item) }
++            }
++            return all
++        }
++        var seenKeys = Set<String>()
++        var results: [LyricsCandidate] = []
++        // Prefer ID-matched candidates first, then keep search matches as fallback.
++        for list in fetched.sorted(by: { ($0.first?.matchedByID ?? false) && !($1.first?.matchedByID ?? false) }) {
++            for item in list where seenKeys.insert(item.id).inserted {
++                results.append(item)
++            }
++        }
++        return results
++    }
++
+     enum Folder: String, CaseIterable {
+         case ncm = "ncm-lyrics", qq = "qq-lyrics", appleMusic = "am-lyrics", spotify = "spotify-lyrics"
+     }
+@@ -13,9 +88,9 @@ enum AMLLLyricsAPI {
+     /// The AMLL lyrics site mirrors the platform folders and is reachable
+     /// without GitHub; jsDelivr and raw GitHub serve the repository itself.
+     static let fileBases = [
++        "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/",
+         "https://amlldb.bikonoo.com/",
+         "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/",
+-        "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/",
+     ]
+ 
+     static func candidates(for track: Track) async throws -> [LyricsCandidate] {
+@@ -149,25 +224,36 @@ enum AMLLLyricsAPI {
+     /// The first mirror holding the file wins; a missing file on one mirror
+     /// may still be on another that synced later.
+     static func file(path: String, bases: [String] = fileBases) async throws -> String? {
+-        for base in bases {
+-            try Task.checkCancellation()
+-            guard let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+-                  let url = URL(string: base + encoded) else { continue }
+-            var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
+-            request.httpShouldHandleCookies = false
+-            request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
+-            request.setValue("application/ttml+xml, application/xml;q=0.9, text/xml;q=0.8", forHTTPHeaderField: "Accept")
+-            do {
+-                let (data, response) = try await URLSession.shared.data(for: request)
+-                try Task.checkCancellation()
+-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+-                      let text = String(data: data, encoding: .utf8), text.contains("<tt") else { continue }
+-                return text
+-            } catch {
+-                try Task.checkCancellation()
++        try Task.checkCancellation()
++        guard let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
++              !bases.isEmpty else { return nil }
++        // Race mirrors in parallel so a slow bikonoo 503 or stalled jsDelivr never
++        // blocks raw GitHub (which answers in under a second).
++        return await withTaskGroup(of: String?.self, returning: String?.self) { group in
++            for base in bases {
++                group.addTask {
++                    guard let url = URL(string: base + encoded) else { return nil }
++                    var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 6)
++                    request.httpShouldHandleCookies = false
++                    request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
++                    request.setValue("application/ttml+xml, application/xml;q=0.9, text/xml;q=0.8", forHTTPHeaderField: "Accept")
++                    guard let (data, response) = try? await URLSession.shared.data(for: request),
++                          let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
++                          let text = String(data: data, encoding: .utf8), text.contains("<tt") else { return nil }
++                    let textOptional: String? = text
++                    return textOptional
++                }
++            }
++            var winner: String? = nil
++            for await result in group {
++                if let result {
++                    winner = result
++                    break
++                }
+             }
++            group.cancelAll()
++            return winner
+         }
+-        return nil
+     }
+ }
+ 
+@@ -194,6 +280,11 @@ struct AMLLLyricsIndexEntry: Hashable, Sendable {
+ 
+     var key: String { ncmMusicIDs.first ?? qqMusicIDs.first ?? appleMusicIDs.first ?? spotifyIDs.first ?? rawLyricFile }
+ 
++    /// Always the Apple Music `am-lyrics` file — never an NCM/QQ folder copy.
++    var appleMusicPath: String? {
++        appleMusicIDs.first.map { "\(AMLLLyricsAPI.Folder.appleMusic.rawValue)/\($0).ttml" }
++    }
++
+     init?(json: [String: Any]) {
+         guard let file = json["rawLyricFile"] as? String, !file.isEmpty,
+               let pairs = json["metadata"] as? [[Any]] else { return nil }
+@@ -237,11 +328,12 @@ actor AMLLLyricsIndex {
+     static let shared = AMLLLyricsIndex()
+ 
+     static let urls = [
+-        "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/metadata/raw-lyrics-index.jsonl",
+         "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/metadata/raw-lyrics-index.jsonl",
++        "https://amlldb.bikonoo.com/metadata/raw-lyrics-index.jsonl",
++        "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/metadata/raw-lyrics-index.jsonl",
+     ]
+     private static let maxAge: TimeInterval = 24 * 3600
+-    private static let retryDelay: TimeInterval = 10 * 60
++    private static let retryDelay: TimeInterval = 60
+ 
+     private var cached: (entries: [AMLLLyricsIndexEntry], date: Date)?
+     private var loading: Task<[AMLLLyricsIndexEntry]?, Never>?
+@@ -288,16 +380,29 @@ actor AMLLLyricsIndex {
+         return entries.isEmpty ? nil : (entries, date)
+     }
+ 
++    /// Download from all mirrors concurrently; first valid parsed index wins.
++    /// (jsDelivr alone can take 90 s on mainland networks; racing avoids the
++    /// old outer timeout cancelling the whole AMLL lookup after jsDelivr.)
+     private static func download() async -> [AMLLLyricsIndexEntry]? {
+-        for link in urls {
+-            guard let url = URL(string: link) else { continue }
+-            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+-            request.httpShouldHandleCookies = false
+-            request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
+-            guard let (data, response) = try? await URLSession.shared.data(for: request),
+-                  let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { continue }
+-            if let entries = await shared.store(String(decoding: data, as: UTF8.self)) { return entries }
++        await withTaskGroup(of: [AMLLLyricsIndexEntry]?.self, returning: [AMLLLyricsIndexEntry]?.self) { group in
++            for link in urls {
++                group.addTask {
++                    guard let url = URL(string: link) else { return nil }
++                    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
++                    request.httpShouldHandleCookies = false
++                    request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
++                    guard let (data, response) = try? await URLSession.shared.data(for: request),
++                          let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
++                          data.count > 1000 else { return nil }
++                    return await AMLLLyricsIndex.shared.store(String(decoding: data, as: UTF8.self))
++                }
++            }
++            var found: [AMLLLyricsIndexEntry]?
++            for await result in group {
++                if let result, !result.isEmpty { found = result; break }
++            }
++            group.cancelAll()
++            return found
+         }
+-        return nil
+     }
+ }
+diff --git a/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift b/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
+index c649eb4..0e4f9a1 100644
+--- a/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
++++ b/Sources/Coda/Core/API/Shared/AlternativeLyricsAPI.swift
+@@ -142,8 +142,11 @@ enum AlternativeLyricsAPI {
+             }
+             let activeProviders = await MainActor.run { LyricsSource.activeProviders }
+             let checks = LyricsSourceChecks()
+-            let selection = try await automatic(track: track, providers: activeProviders,
+-                                                onUpdate: onUpdate, onChecked: { checked, hasLyrics in
++            // Pure tier ladder: returns ONE chosen source and never swaps
++            // mid-resolution (onUpdate intentionally unused in automatic mode).
++            _ = onUpdate
++            let selection = try await tieredAutomatic(track: track, providers: activeProviders,
++                                                      onChecked: { checked, hasLyrics in
+                 await checks.record(checked, hasLyrics)
+                 await onChecked?(checked, hasLyrics)
+             }) { source in
+@@ -212,6 +215,178 @@ enum AlternativeLyricsAPI {
+         return selection
+     }
+ 
++    /// Tiered automatic resolver (no mid-song source switching):
++    ///   1. NetEase lyrics with a real (>=50% coverage) translation.
++    ///   2. QQ Music lyrics with a real (>=50% coverage) translation.
++    ///   3. No real translation in either: best original lyrics (QQ preferred
++    ///      for foreign songs, then best-scoring NetEase/QQ/other originals).
++    /// Apple Music (`am-direct` / AMLL `am-lyrics`) is excluded from automatic
++    /// resolution: Apple gates official lyrics behind an AM subscription and
++    /// AMLL's `am-lyrics` coverage proved too sparse in testing. Manual source
++    /// selection is unaffected.
++    static func tieredAutomatic(track: Track, timeout: TimeInterval = 12,
++                                providers: [LyricsSource] = LyricsSource.providers,
++                                onChecked: SourceCheck? = nil,
++                                loader: @escaping @Sendable (LyricsSource) async throws -> [LyricsCandidate]) async throws -> LyricsSelection {
++        var seenSources = Set<LyricsSource>()
++        let uniqueSources = providers.filter { seenSources.insert($0).inserted }
++        let neteaseSource = uniqueSources.first { $0.provider == .netease }
++        let amGeneralKey = "src:" + LyricsSource.amll.rawValue
++
++        func list(_ state: TierFetchState) -> [LyricsCandidate] {
++            if case .loaded(let items) = state { return items }
++            return []
++        }
++        func settled(_ state: TierFetchState) -> Bool {
++            if case .pending = state { return false }
++            return true
++        }
++        func bestTranslated(_ candidates: [LyricsCandidate]) -> LyricsSelection? {
++            let valid = candidates.filter { candidate in
++                LyricsMatching.qualityScore(candidate.response, duration: track.duration, track: track) != nil
++                    && LyricTranslationQuality.hasRealTranslation(candidate.response, track: track)
++            }
++            return LyricsMatching.best(valid, for: track)
++        }
++        func bestOriginal(qq: [LyricsCandidate], ne: [LyricsCandidate], others: [LyricsCandidate]) -> LyricsSelection? {
++            let firstCandidate = ne.first ?? qq.first
++            let sampleLines = firstCandidate.map { LyricsParser.parse($0.response, track: track).lines } ?? []
++            if !LyricTranslationQuality.looksChinese(track: track, sampleLines: sampleLines) {
++                if let s = LyricsMatching.best(qq, for: track) { return s }
++            }
++            return LyricsMatching.best(ne + qq + others, for: track)
++        }
++
++        let start = Date()
++        func elapsed() -> TimeInterval { Date().timeIntervalSince(start) }
++        struct TierEvent: Sendable {
++            let key: String
++            let candidates: [LyricsCandidate]?
++            let source: LyricsSource?
++            let failed: Bool
++            let isTick: Bool
++        }
++
++        let selection = await withTaskGroup(of: Void.self, returning: LyricsSelection?.self) { group in
++            let (stream, continuation) = AsyncStream<TierEvent>.makeStream()
++            for source in uniqueSources {
++                let key = "src:" + source.rawValue
++                group.addTask {
++                    let r = await withTaskGroup(of: [LyricsCandidate]?.self, returning: [LyricsCandidate]?.self) { race in
++                        race.addTask {
++                            do { return try await loader(source) } catch Failure.noMatch { return [] } catch { return nil }
++                        }
++                        race.addTask {
++                            try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeout) * 1_000_000_000))
++                            return nil
++                        }
++                        let first = await race.next() ?? nil
++                        race.cancelAll()
++                        return first
++                    }
++                    let has = r.map { LyricsMatching.best($0, for: track) != nil } ?? false
++                    continuation.yield(TierEvent(key: key, candidates: r, source: source, failed: !has, isTick: false))
++                }
++            }
++            // Real 0.25 s heartbeat yields a tick on every interval so time
++            // windows (5.5 s / 3.5 s / 8.0 s / 12 s) advance on schedule.
++            group.addTask {
++                for _ in 0..<52 {
++                    if Task.isCancelled { break }
++                    try? await Task.sleep(nanoseconds: 250_000_000)
++                    if Task.isCancelled { break }
++                    continuation.yield(TierEvent(key: "tick", candidates: nil, source: nil, failed: false, isTick: true))
++                }
++            }
++
++            var neState = TierFetchState.pending
++            var qqState = TierFetchState.pending
++            var amGeneralState = TierFetchState.pending
++            var otherResults: [LyricsCandidate] = []
++            var reportedSources = Set<LyricsSource>()
++            var reportedAMLLPositive = false
++            var reportedAMLLNegative = false
++            var neResolvedAt: TimeInterval?
++            var finalSelection: LyricsSelection?
++
++            for await event in stream {
++                if event.isTick {
++                    // Time-driven window checks below run on every heartbeat.
++                } else if event.key == amGeneralKey {
++                    amGeneralState = event.failed ? .failed : .loaded(event.candidates ?? [])
++                } else if let src = event.source {
++                    if src.provider == .netease { neState = event.failed ? .failed : .loaded(event.candidates ?? []) }
++                    if src.provider == .qq { qqState = event.failed ? .failed : .loaded(event.candidates ?? []) }
++                    if !event.failed && src != .amll && reportedSources.insert(src).inserted {
++                        let items = event.candidates ?? []
++                        await onChecked?(src, !items.isEmpty && LyricsMatching.best(items, for: track) != nil)
++                    }
++                    if src.provider != .netease && src.provider != .qq && src != .amll {
++                        otherResults.append(contentsOf: event.candidates ?? [])
++                    }
++                }
++
++                // Report AMLL catalog availability from the regular `.amll` source
++                // only (drives the source picker badge; never enters the tiers).
++                if !reportedAMLLPositive && !reportedAMLLNegative {
++                    if LyricsMatching.best(list(amGeneralState), for: track) != nil {
++                        reportedAMLLPositive = true
++                        await onChecked?(.amll, true)
++                    } else if settled(amGeneralState) {
++                        reportedAMLLNegative = true
++                        await onChecked?(.amll, false)
++                    }
++                }
++
++                let now = elapsed()
++                let neSettled = settled(neState) || neteaseSource == nil || now >= 5.5
++                if neSettled && neResolvedAt == nil { neResolvedAt = now }
++
++                if neSettled {
++                    // 1. NetEase real translation -> immediate winner.
++                    if let win = bestTranslated(list(neState)) {
++                        finalSelection = win
++                    } else if let win = bestTranslated(list(qqState)) {
++                        // 2. QQ real translation -> immediate winner (no AM wait).
++                        finalSelection = win
++                    } else {
++                        // QQ is still pending or empty: give a pending QQ a short
++                        // grace window after NetEase settles, then use originals.
++                        let qqReadyToSkip = settled(qqState) || now >= 8.0
++                            || (neResolvedAt.map { now - $0 >= 3.5 } ?? false)
++                        if qqReadyToSkip {
++                            let others = otherResults.filter { c in
++                                let p = c.source.provider
++                                return p != .netease && p != .qq
++                            }
++                            if let win = bestOriginal(qq: list(qqState), ne: list(neState), others: others) {
++                                finalSelection = win
++                            }
++                        }
++                    }
++                }
++
++                // 12.0 s hard fallback: never fail if any candidate already arrived.
++                if finalSelection == nil, now >= 12.0 {
++                    let pool = list(qqState) + list(neState) + otherResults
++                    finalSelection = LyricsMatching.best(pool, for: track)
++                }
++
++                if finalSelection != nil {
++                    group.cancelAll()
++                    continuation.finish()
++                    break
++                }
++            }
++            group.cancelAll()
++            continuation.finish()
++            if Task.isCancelled { return nil }
++            return finalSelection
++        }
++        guard let selection else { throw Failure.noMatch }
++        return selection
++    }
++
+     static func candidates(track: Track, source: LyricsSource) async throws -> [LyricsCandidate] {
+         try Task.checkCancellation()
+         if source == .automatic { return [] }
+@@ -506,3 +681,12 @@ enum AlternativeLyricsAPI {
+         }
+     }
+ }
++
++
++/// Three-state fetch progress for tier decisions (distinguishes "still loading"
++/// from "returned empty / failed").
++private enum TierFetchState {
++    case pending
++    case failed
++    case loaded([LyricsCandidate])
++}
+diff --git a/Sources/Coda/Core/Models/LyricsMatching.swift b/Sources/Coda/Core/Models/LyricsMatching.swift
+index 5d406c6..a74cbc7 100644
+--- a/Sources/Coda/Core/Models/LyricsMatching.swift
++++ b/Sources/Coda/Core/Models/LyricsMatching.swift
+@@ -66,8 +66,8 @@ enum LyricsMatching {
+             return RecordingMatcher.normalized(words.map(\.text).joined()) == RecordingMatcher.normalized(line.text)
+         }.count
+         let wordBonus = 24 * Double(timed) / Double(lines.count)
+-        let translated = lines.filter { $0.translation?.isEmpty == false }.count
+-        return wordBonus + 2 * Double(translated) / Double(lines.count)
++        let translated = lines.filter { LyricTranslationQuality.isValid($0.translation, original: $0.text) }.count
++        return wordBonus + 14 * Double(translated) / Double(lines.count)
+     }
+ 
+     static func isInstrumental(_ candidate: LyricsCandidate) -> Bool {
+@@ -161,3 +161,51 @@ actor LyricsSourceChecks {
+     private(set) var values: [LyricsSource: Bool] = [:]
+     func record(_ source: LyricsSource, _ hasLyrics: Bool) { values[source] = hasLyrics }
+ }
++
++
++/// Shared definition of a "real translation": non-placeholder text that is not
++/// just a copy of the original line, and covers at least half of the song.
++/// Tiny partial translations (2-25% of lines) do not block a better tier.
++enum LyricTranslationQuality {
++    static let minCoverage: Double = 0.5
++
++    static func isValid(_ translation: String?, original: String) -> Bool {
++        guard let raw = translation?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return false }
++        if raw == "//" || raw == "/" { return false }
++        let key = RecordingMatcher.normalized(raw)
++        guard !key.isEmpty else { return false }
++        return key != RecordingMatcher.normalized(original)
++    }
++
++    static func coverage(in response: LyricResponse, track: Track?) -> Double {
++        let parsed = LyricsParser.parse(response, track: track)
++        guard !parsed.isInstrumental else { return 0 }
++        let lines = parsed.lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
++        guard !lines.isEmpty else { return 0 }
++        let translated = lines.filter { isValid($0.translation, original: $0.text) }.count
++        return Double(translated) / Double(lines.count)
++    }
++
++    static func hasRealTranslation(_ response: LyricResponse, track: Track?) -> Bool {
++        coverage(in: response, track: track) >= minCoverage
++    }
++
++    /// True when the song (from its lyric body or title) is mainly Chinese.
++    static func looksChinese(track: Track, sampleLines: [LyricLine]) -> Bool {
++        let text: String
++        if !sampleLines.isEmpty {
++            text = sampleLines.prefix(25).map(\.text).joined()
++        } else {
++            text = track.name
++        }
++        var han = 0
++        var letters = 0
++        for scalar in text.unicodeScalars {
++            if CharacterSet.alphanumerics.contains(scalar) {
++                letters += 1
++                if (0x4E00...0x9FFF).contains(scalar.value) { han += 1 }
++            }
++        }
++        return letters > 0 && Double(han) / Double(letters) >= 0.5
++    }
++}
+diff --git a/Sources/Coda/Core/MotionCover/MotionBackgroundResolverV2.swift b/Sources/Coda/Core/MotionCover/MotionBackgroundResolverV2.swift
+new file mode 100644
+index 0000000..89cd28d
+--- /dev/null
++++ b/Sources/Coda/Core/MotionCover/MotionBackgroundResolverV2.swift
+@@ -0,0 +1,387 @@
++import CryptoKit
++import Foundation
++
++struct MotionTrackQuery: Sendable {
++    let target: RecordingTarget
++    let title: String
++    let mainArtist: String
++    let albumName: String
++    let providerRaw: String
++    let trackID: Int
++    let qqMid: String?
++    let qqAlbumMID: String?
++    let trackKey: String
++
++    init(track: Track) {
++        target = RecordingTarget(track: track)
++        title = track.name
++        mainArtist = track.artists.first?.name ?? ""
++        albumName = track.album.name
++        providerRaw = track.provider.rawValue
++        trackID = track.id
++        qqMid = track.platformSong?.qq?.mid
++        qqAlbumMID = track.platformSong?.qq?.albumMID
++        trackKey = track.platformSong?.identityKey ?? "\(track.provider.rawValue)-\(track.id)"
++    }
++
++    var fileToken: String {
++        let digest = SHA256.hash(data: Data(trackKey.utf8))
++        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
++    }
++}
++
++enum ExtraMotionSource: String, Sendable {
++    case ncm, qq
++}
++
++/// Local cache for NetEase / QQ dynamic-cover MP4s (V2 directory, isolated from
++/// both Apple Music's store and V1's `extra/` + `extra-index.json`).
++/// MP4s are cached permanently once downloaded (CDN `vkey` / `videoPlayUrl`
++/// expiry does not matter after download). "No video" negative cache is kept
++/// short (18h on disk, 2min in memory for network errors) and per-source so a
++/// NetEase miss never suppresses QQ or vice versa.
++actor V2ExtraCoverStore {
++    static let shared = V2ExtraCoverStore()
++
++    private struct Entry: Codable {
++        var fileName: String
++        var size: Int
++        var savedAt: TimeInterval
++        var lastUsed: TimeInterval
++    }
++
++    private struct IndexFile: Codable {
++        var entries: [String: Entry]
++        var misses: [String: TimeInterval]
++    }
++
++    private let directory: URL
++    private let indexURL: URL
++    private let maxFiles = 220
++    private let maxBytes: Int64 = 320 * 1024 * 1024
++    private let missTTL: TimeInterval = 18 * 3600
++    private let failureTTL: TimeInterval = 120
++
++    private var entries: [String: Entry] = [:]
++    private var misses: [String: TimeInterval] = [:]
++    private var memoryFailures: [String: TimeInterval] = [:]
++    private var inflight: [String: Task<URL?, Never>] = [:]
++    private let session: URLSession
++
++    init() {
++        directory = CodaPaths.motionCovers.appendingPathComponent("v2-extra", isDirectory: true)
++        indexURL = directory.appendingPathComponent("v2-index.json")
++        let cfg = URLSessionConfiguration.ephemeral
++        cfg.urlCache = nil
++        cfg.httpShouldSetCookies = false
++        cfg.timeoutIntervalForRequest = 20
++        cfg.timeoutIntervalForResource = 45
++        session = URLSession(configuration: cfg)
++        if let loaded = Self.readIndex(from: indexURL) {
++            entries = loaded.entries
++            misses = loaded.misses
++        }
++    }
++
++    func cached(source: ExtraMotionSource, query: MotionTrackQuery) -> URL? {
++        let key = source.rawValue + "|" + query.trackKey
++        guard let entry = entries[key] else { return nil }
++        let fileURL = directory.appendingPathComponent(entry.fileName)
++        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
++              let size = (attrs[.size] as? NSNumber)?.int64Value, size > 1024 else {
++            entries.removeValue(forKey: key)
++            saveIndex()
++            return nil
++        }
++        entries[key]?.lastUsed = Date().timeIntervalSince1970
++        return fileURL
++    }
++
++    func video(source: ExtraMotionSource, query: MotionTrackQuery, isPrefetch: Bool = false) async -> URL? {
++        if let hit = cached(source: source, query: query) { return hit }
++        let key = source.rawValue + "|" + query.trackKey
++        let now = Date().timeIntervalSince1970
++
++        if let failAt = memoryFailures[key], now - failAt < failureTTL { return nil }
++        if let missAt = misses[key], now - missAt < missTTL { return nil }
++
++        if let existing = inflight[key] { return await existing.value }
++        let task = Task { [weak self] () -> URL? in
++            guard let self else { return nil }
++            return await self.performLookup(source: source, query: query, isPrefetch: isPrefetch)
++        }
++        inflight[key] = task
++        let result = await task.value
++        inflight[key] = nil
++        return result
++    }
++
++    // MARK: - Lookup + download
++
++    private func performLookup(source: ExtraMotionSource, query: MotionTrackQuery, isPrefetch: Bool) async -> URL? {
++        let key = source.rawValue + "|" + query.trackKey
++        let now = Date().timeIntervalSince1970
++
++        switch source {
++        case .ncm:
++            let urls: [URL]
++            do {
++                urls = try await NcmMotionClientV2.shared.videoURLs(for: query)
++            } catch {
++                // A failed prefetch must not suppress the real play attempt.
++                if !isPrefetch { memoryFailures[key] = now }
++                return nil
++            }
++            guard !urls.isEmpty else {
++                misses[key] = now
++                saveIndex()
++                return nil
++            }
++            let candidates = urls.map { MotionDownloadCandidate(fileName: "ncm_\(query.fileToken).mp4", urls: [$0]) }
++            return await downloadFirst(candidates, key: key, query: query, isPrefetch: isPrefetch)
++        case .qq:
++            let outcome = await QQMotionClientV2.lookup(for: query)
++            switch outcome {
++            case .candidates(let candidates):
++                return await downloadFirst(candidates, key: key, query: query, isPrefetch: isPrefetch)
++            case .empty:
++                misses[key] = now
++                saveIndex()
++                return nil
++            case .failed:
++                if !isPrefetch { memoryFailures[key] = now }
++                return nil
++            }
++        }
++    }
++
++    private func downloadFirst(_ candidates: [MotionDownloadCandidate], key: String, query: MotionTrackQuery, isPrefetch: Bool) async -> URL? {
++        let fm = FileManager.default
++        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
++
++        for candidate in candidates.prefix(8) {
++            for url in candidate.urls.prefix(4) {
++                guard !Task.isCancelled else { return nil }
++                var request = URLRequest(url: url)
++                request.cachePolicy = .reloadIgnoringLocalCacheData
++                request.timeoutInterval = 25
++                guard let (tempURL, response) = try? await session.download(for: request),
++                      let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
++                      Self.isValidMP4(at: tempURL) else { continue }
++
++                // Prefer a stable file name per (source, track); QQ candidates of
++                // distinct vids keep their vid-specific name to avoid clobbering
++                // a file another source still references.
++                let finalName = candidate.fileName
++                let finalURL = directory.appendingPathComponent(finalName)
++                if fm.fileExists(atPath: finalURL.path) { try? fm.removeItem(at: finalURL) }
++                do {
++                    try fm.moveItem(at: tempURL, to: finalURL)
++                } catch {
++                    continue
++                }
++                if let sizeNum = try? fm.attributesOfItem(atPath: finalURL.path)[.size] as? NSNumber, sizeNum.int64Value > 0 {
++                    // Remove previous file for this track key if name changed.
++                    if let old = entries[key], old.fileName != finalName,
++                       !entries.contains(where: { $0.key != key && $0.value.fileName == old.fileName }) {
++                        try? fm.removeItem(at: directory.appendingPathComponent(old.fileName))
++                    }
++                    let now = Date().timeIntervalSince1970
++                    entries[key] = Entry(fileName: finalName, size: Int(sizeNum.int64Value), savedAt: now, lastUsed: now)
++                    misses.removeValue(forKey: key)
++                    memoryFailures.removeValue(forKey: key)
++                    pruneIfNeeded()
++                    saveIndex()
++                    return finalURL
++                }
++            }
++        }
++
++        // Downloaded URLs were found, but none downloaded cleanly (expired
++        // links or slow network): short in-memory retry only, no long disk miss.
++        // A prefetch failure stays out of the negative cache entirely.
++        if !isPrefetch { memoryFailures[key] = Date().timeIntervalSince1970 }
++        return nil
++    }
++
++    private static func isValidMP4(at url: URL) -> Bool {
++        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
++              let size = (attrs[.size] as? NSNumber)?.int64Value,
++              size > 1024, size <= 30 * 1024 * 1024,
++              let handle = try? FileHandle(forReadingFrom: url) else { return false }
++        defer { try? handle.close() }
++        guard let head = try? handle.read(upToCount: 64), head.count >= 12 else { return false }
++        return head.range(of: Data("ftyp".utf8)) != nil
++    }
++
++    // MARK: - Index & pruning
++
++    private nonisolated static func readIndex(from url: URL) -> (entries: [String: Entry], misses: [String: TimeInterval])? {
++        guard let data = try? Data(contentsOf: url),
++              let decoded = try? JSONDecoder().decode(IndexFile.self, from: data) else { return nil }
++        return (decoded.entries, decoded.misses)
++    }
++
++    private func saveIndex() {
++        let snapshot = IndexFile(entries: entries, misses: misses)
++        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        if let data = try? JSONEncoder().encode(snapshot) {
++            try? data.write(to: indexURL, options: .atomic)
++        }
++    }
++
++    private func pruneIfNeeded() {
++        let sorted = entries.sorted { $0.value.lastUsed < $1.value.lastUsed }
++        var total = sorted.reduce(Int64(0)) { $0 + Int64($1.value.size) }
++        var removed = false
++        for (key, entry) in sorted {
++            if entries.count <= maxFiles && total <= maxBytes { break }
++            // Do not delete files downloaded very recently.
++            if Date().timeIntervalSince1970 - entry.savedAt < 3600 { continue }
++            let stillUsed = entries.contains { $0.key != key && $0.value.fileName == entry.fileName }
++            if !stillUsed {
++                try? FileManager.default.removeItem(at: directory.appendingPathComponent(entry.fileName))
++            }
++            entries.removeValue(forKey: key)
++            total -= Int64(entry.size)
++            removed = true
++        }
++        if removed { saveIndex() }
++    }
++}
++
++// MARK: - Coordinator bridging AM (upstream store) and NCM / QQ (V2 store)
++
++@MainActor
++enum MotionBackgroundResolverV2 {
++    enum Source: Equatable, Sendable {
++        case am, ncm, qq
++
++        var label: String {
++            switch self {
++            case .am: return "Apple Music"
++            case .ncm: return "网易云音乐"
++            case .qq: return "QQ音乐"
++            }
++        }
++    }
++
++    /// Locked source tier: Apple Music first, Netease second, QQ third.
++    /// Deliberately independent of the music-library provider: the old
++    /// provider-keyed order let a Netease library outrank Apple Music, which
++    /// read as "Netease steals the Apple Music motion".
++    static let lockedOrder: [Source] = [.am, .ncm, .qq]
++
++    /// Grace windows: a fallback only starts once the tier above it has
++    /// explicitly failed or timed out. No hedged race, no first-download-wins.
++    static let amGraceSeconds: Double = 7
++    static let fallbackGraceSeconds: Double = 5
++
++    /// Instant display hits Apple Music cache only. A stale Netease/QQ cache
++    /// must never suppress a fresh Apple Music lookup; fallback caches are
++    /// consulted inside `video(for:)` after Apple Music fails.
++    static func cached(for track: Track) async -> URL? {
++        MotionCoverStore.shared.cached(for: track)
++    }
++
++    static func video(for track: Track, isPrefetch: Bool = false) async -> URL? {
++        let query = MotionTrackQuery(track: track)
++        if let hit = MotionCoverStore.shared.cached(for: track) { return hit }
++        if Task.isCancelled { return nil }
++
++        // Tier 1: Apple Music, with a grace window. The lookup keeps running
++        // into the disk cache after the window expires, so a slow transcode
++        // still hits instantly next play.
++        if let am = await withGrace(seconds: amGraceSeconds, { await MotionCoverStore.shared.video(for: track) }) {
++            RunLog.info(.playback, "动态背景命中 Apple Music：\(track.name)")
++            return am
++        }
++        if Task.isCancelled { return nil }
++
++        // Tiers 2/3: only reached once Apple Music produced nothing.
++        for source in [Source.ncm, Source.qq] {
++            guard let extra = source.extra else { continue }
++            if let hit = await V2ExtraCoverStore.shared.cached(source: extra, query: query) {
++                RunLog.info(.playback, "动态背景命中 \(source.label)（缓存）：\(track.name)")
++                return hit
++            }
++            let found = await withGrace(seconds: fallbackGraceSeconds) {
++                await V2ExtraCoverStore.shared.video(source: extra, query: query, isPrefetch: isPrefetch)
++            }
++            if let found {
++                RunLog.info(.playback, "动态背景命中 \(source.label)：\(track.name)")
++                return found
++            }
++            if Task.isCancelled { return nil }
++        }
++        return nil
++    }
++
++    /// Runs `work` with a grace window. Expiry delivers nil but does NOT cancel
++    /// the lookup: it finishes into the disk cache for the next play.
++    private static func withGrace(seconds: Double, _ work: @escaping @Sendable () async -> URL?) async -> URL? {
++        let latch = GraceLatch()
++        let stream = AsyncStream<URL?> { continuation in
++            latch.attach(continuation)
++            Task {
++                let url = await work()
++                latch.emit(url)
++            }
++            Task {
++                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
++                latch.expire()
++            }
++            continuation.onTermination = { _ in latch.finish() }
++        }
++        return await withTaskCancellationHandler {
++            for await url in stream { return url }
++            return nil
++        } onCancel: {
++            latch.finish()
++        }
++    }
++}
++
++extension MotionBackgroundResolverV2.Source {
++    var extra: ExtraMotionSource? {
++        switch self {
++        case .am: return nil
++        case .ncm: return .ncm
++        case .qq: return .qq
++        }
++    }
++}
++
++/// One-shot latch for a grace window: the first of {result, expiry, cancel}
++/// wins; later completions are ignored (they only warm the cache).
++private final class GraceLatch: @unchecked Sendable {
++    private let lock = NSLock()
++    private var continuation: AsyncStream<URL?>.Continuation?
++    private var finished = false
++
++    func attach(_ continuation: AsyncStream<URL?>.Continuation) {
++        lock.lock()
++        defer { lock.unlock() }
++        self.continuation = continuation
++        if finished { continuation.finish() }
++    }
++
++    func emit(_ url: URL?) {
++        lock.lock()
++        defer { lock.unlock() }
++        guard !finished, let continuation else { return }
++        finished = true
++        continuation.yield(url)
++        continuation.finish()
++    }
++
++    func expire() { emit(nil) }
++
++    func finish() {
++        lock.lock()
++        defer { lock.unlock() }
++        guard !finished else { return }
++        finished = true
++        continuation?.finish()
++    }
++}
+diff --git a/Sources/Coda/Core/MotionCover/MotionHandoffReducer.swift b/Sources/Coda/Core/MotionCover/MotionHandoffReducer.swift
+new file mode 100644
+index 0000000..c081241
+--- /dev/null
++++ b/Sources/Coda/Core/MotionCover/MotionHandoffReducer.swift
+@@ -0,0 +1,146 @@
++import Foundation
++
++/// Pure decision core for the motion-cover handoff (Build 8, plan C). No UIKit
++/// and no real timing: `reduce` returns the effects the shell must run (a
++/// lookup, a timer, a dissolve). Keeping it pure makes the tricky edges —
++/// A→B→A, same-URL continuation, hold-vs-static, first-frame timeout, close —
++/// unit-testable without a device.
++struct MotionHandoffReducer {
++    enum Phase: Equatable {
++        /// No motion on screen; the still cover shows.
++        case staticCover
++        /// A video is on screen and stable.
++        case showing
++        /// The old video stays on screen while the new one is fetched/decoded,
++        /// bounded by a short grace window.
++        case holding
++        /// The new video is fading in over the old (or over the still cover).
++        case dissolving
++    }
++
++    enum Event: Equatable {
++        case select(trackID: Int?, cachedURL: URL?, prefetchInFlight: Bool)
++        case resolved(trackID: Int, url: URL)
++        case firstFrame(url: URL)
++        case holdExpired
++        case firstFrameTimeout
++        case dissolveFinished
++        case closed
++    }
++
++    enum Effect: Equatable {
++        case lookup(trackID: Int)
++        case startHold(seconds: Double)
++        case cancelHold
++        case startFirstFrameTimeout(seconds: Double)
++        case cancelFirstFrameTimeout
++        case beginDissolve(seconds: Double)
++        case promoteIncoming
++        case clearIncoming
++        case stopAll
++    }
++
++    struct State: Equatable {
++        var currentTrackID: Int?
++        var displayedURL: URL?
++        var incomingURL: URL?
++        var incomingReady = false
++        var phase: Phase = .staticCover
++
++        /// The display predicate: is there motion on screen right now? This —
++        /// not a per-track readiness — drives the still cover and the fluid
++        /// background, so a held old video keeps the page immersive.
++        var screenHasMotion: Bool {
++            displayedURL != nil || (phase == .dissolving && incomingURL != nil)
++        }
++    }
++
++    /// Grace window for a held old video. Only cached / prefetch-in-flight
++    /// tracks hold at all; an uncached fetch (1.4–2.5s measured) goes static at
++    /// once instead of hanging the old cover then flipping twice.
++    static let holdSeconds: Double = 0.6
++    static let firstFrameSeconds: Double = 1.0
++    static let dissolveSeconds: Double = 0.45
++
++    static func reduce(_ state: inout State, _ event: Event) -> [Effect] {
++        switch event {
++        case let .select(trackID, cachedURL, prefetchInFlight):
++            // Re-selecting the track already on screen changes nothing.
++            if trackID == state.currentTrackID, state.displayedURL != nil, state.phase != .staticCover {
++                return []
++            }
++            state.currentTrackID = trackID
++            // Any pending incoming belonged to the previous target (A→B→A).
++            state.incomingURL = nil
++            state.incomingReady = false
++            guard let trackID else {
++                state.displayedURL = nil
++                state.phase = .staticCover
++                return [.stopAll]
++            }
++            // The same video continues across tracks of one album: bookkeeping only.
++            if let cachedURL, cachedURL == state.displayedURL {
++                state.phase = .showing
++                return []
++            }
++            let canHold = (cachedURL != nil || prefetchInFlight) && state.displayedURL != nil
++            if canHold {
++                state.phase = .holding
++                return [.lookup(trackID: trackID), .startHold(seconds: holdSeconds)]
++            }
++            state.displayedURL = nil
++            state.phase = .staticCover
++            return [.lookup(trackID: trackID)]
++
++        case let .resolved(trackID, url):
++            guard trackID == state.currentTrackID else { return [] }
++            if url == state.displayedURL {
++                state.incomingURL = nil
++                state.incomingReady = false
++                state.phase = .showing
++                return []
++            }
++            state.incomingURL = url
++            state.incomingReady = false
++            return [.startFirstFrameTimeout(seconds: firstFrameSeconds)]
++
++        case let .firstFrame(url):
++            guard url == state.incomingURL else { return [] }
++            state.incomingReady = true
++            state.phase = .dissolving
++            return [.beginDissolve(seconds: dissolveSeconds), .cancelHold, .cancelFirstFrameTimeout]
++
++        case .holdExpired:
++            guard state.phase == .holding else { return [] }
++            // Grace over and the new frame is not ready: drop the old video to
++            // the still cover; the pending incoming still fades in when ready.
++            state.displayedURL = nil
++            state.phase = .staticCover
++            return [.cancelHold]
++
++        case .firstFrameTimeout:
++            guard state.incomingURL != nil, !state.incomingReady else { return [] }
++            state.incomingURL = nil
++            state.incomingReady = false
++            state.displayedURL = nil
++            state.phase = .staticCover
++            return [.clearIncoming, .cancelHold]
++
++        case .dissolveFinished:
++            guard state.phase == .dissolving, let url = state.incomingURL else { return [] }
++            state.displayedURL = url
++            state.incomingURL = nil
++            state.incomingReady = false
++            state.phase = .showing
++            return [.promoteIncoming]
++
++        case .closed:
++            // The page animates away with the current cover kept in place, but a
++            // pending incoming must not survive to swap in behind the user.
++            state.incomingURL = nil
++            state.incomingReady = false
++            state.phase = state.displayedURL != nil ? .showing : .staticCover
++            return [.cancelHold, .cancelFirstFrameTimeout, .clearIncoming]
++        }
++    }
++}
+\ No newline at end of file
