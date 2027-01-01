@@ -1,0 +1,1 @@
+trigger clean-06 fix run (album hero loader) after d2003306
