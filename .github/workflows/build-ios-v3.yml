@@ -99,7 +99,19 @@ jobs:
           git apply --whitespace=nowarn "$CLEAN04_PATCH"
           echo "Applied clean-04-glow-settle.patch cleanly (SHA256 verified)."
 
-          cat "$CLEAN01_PATCH" "$CLEAN02_PATCH" "$CLEAN03_PATCH" "$CLEAN04_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean-full.patch"
+          CLEAN05_PATCH="$GITHUB_WORKSPACE/patches/clean-05-declutter.patch"
+          test -s "$CLEAN05_PATCH"
+          CLEAN05_SHA="5fde3b1ee9bfe17a79b65eb040f1fa6c120b9209db75125961b5c2a342776094"
+          if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$CLEAN05_SHA" "$CLEAN05_PATCH" | sha256sum -c -
+          else
+            printf '%s  %s\n' "$CLEAN05_SHA" "$CLEAN05_PATCH" | shasum -a 256 -c -
+          fi
+          git apply --check --whitespace=nowarn "$CLEAN05_PATCH"
+          git apply --whitespace=nowarn "$CLEAN05_PATCH"
+          echo "Applied clean-05-declutter.patch cleanly (SHA256 verified)."
+
+          cat "$CLEAN01_PATCH" "$CLEAN02_PATCH" "$CLEAN03_PATCH" "$CLEAN04_PATCH" "$CLEAN05_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean-full.patch"
           echo "SOURCE_DIR=$RUNNER_TEMP/work/src" >> "$GITHUB_ENV"
 
       - name: Build unsigned iOS app (Release)
@@ -146,7 +158,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          RELEASE_NOTES="干净重基包（版本 0.1.8）：从纯上游 1e8deb6 (0.1.7) 起，不叠任何旧补丁。iPhone 专辑页/歌单页换成 AM iOS 26 版式——全出血头图、压底居中标题/歌手/元数据、悬浮玻璃返回与分享、玻璃 shuffle＋白播放＋收藏三钮、纯序号无缩略图列表、滚动磨砂粘性顶栏、悬浮迷你底栏（左歌词、右搜索），详情页隐藏整条标签栏；背景为 B 呼吸放大封面（与头图同源同几何＋重模糊＋慢域扭曲＋呼吸光晕）；头图动态源为 AM-only（梯队 1 完整 1:1 mp4 静音循环，梯队 2 静态兜底，无动态回退静态＋B 呼吸）；歌单为去心单封面全出血＋标题旁小玻璃心徽章。clean-03 消缝：头图加高铺到操作排后面、底边长渐变融进同源背景、删除黑 scrim 暗带、头图与背景共用顶锚慢缩放，1:1 复刻 AM 无硬底边观感。clean-04 去浮空光晕：删除固定屏幕坐标的呼吸光晕（滚走后浮在列表上成一团晕），改为滚过头图后背景按进度向封面同源平均色沉降（留 15% 模糊纹理；scroll=0 零作用、缝不动）。播放页满屏动效为上游原版自带、未改动；不碰评论区、MV、歌单 PlaylistDetailHero 与 .styleA；iPad/Mac 分支保持上游。上游基线 1e8deb6 (0.1.7)，Coda 许可 AGPL-3.0。"
+          RELEASE_NOTES="干净重基包（版本 0.1.8）：从纯上游 1e8deb6 (0.1.7) 起，不叠任何旧补丁。iPhone 专辑页/歌单页换成 AM iOS 26 版式——全出血头图、压底居中标题/歌手/元数据、纯序号无缩略图列表、滚动磨砂粘性顶栏（只留标题）、底部与外面共用原生玻璃标签栏＋迷你条（AM 同款，clean-05 已删顶钮/操作排/自绘底栏与两侧圆钮），列表从玻璃下滚过；背景为 B 呼吸放大封面（与头图同源同几何＋重模糊＋慢域扭曲＋呼吸光晕）；头图动态源为 AM-only（梯队 1 完整 1:1 mp4 静音循环，梯队 2 静态兜底，无动态回退静态＋B 呼吸）；歌单为去心单封面全出血＋标题旁小玻璃心徽章。clean-03 消缝：头图加高下铺（AM 式几何）、底边长渐变融进同源背景、删除黑 scrim 暗带、头图与背景共用顶锚慢缩放，1:1 复刻 AM 无硬底边观感。clean-04 去浮空光晕：删除固定屏幕坐标的呼吸光晕（滚走后浮在列表上成一团晕），改为滚过头图后背景按进度向封面同源平均色沉降（留 15% 模糊纹理；scroll=0 零作用、缝不动）。clean-05 删假留真＋底栏同步：删掉顶部返回/分享/更多钮、shuffle/播放/收藏操作排、自绘底栏与歌词/搜索圆钮（用户判定假且重叠）；详情页不再隐藏标签栏与迷你条配件，与外面共用同一条原生玻璃底栏（AM 录屏同款：列表从玻璃下滚过），旧令牌制隐藏造成的侧滑返回后外面栏消失泄漏随之消除；末行按标签栏＋迷你条＋安全区让位。播放页满屏动效为上游原版自带、未改动；不碰评论区、MV、歌单 PlaylistDetailHero 与 .styleA；iPad/Mac 分支保持上游。上游基线 1e8deb6 (0.1.7)，Coda 许可 AGPL-3.0。"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
               --title "Coda iOS V3 干净重基（AM 版式）" \
