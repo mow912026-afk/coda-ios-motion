@@ -75,7 +75,19 @@ jobs:
           git apply --whitespace=nowarn "$CLEAN02_PATCH"
           echo "Applied clean-02-am-detail-fix.patch cleanly (SHA256 verified)."
 
-          cat "$CLEAN01_PATCH" "$CLEAN02_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean-full.patch"
+          CLEAN03_PATCH="$GITHUB_WORKSPACE/patches/clean-03-am-seam.patch"
+          test -s "$CLEAN03_PATCH"
+          CLEAN03_SHA="a44cadb8deceb5ec7a19eb61c7d61e2995984ef18952277e590192cee7d0055f"
+          if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$CLEAN03_SHA" "$CLEAN03_PATCH" | sha256sum -c -
+          else
+            printf '%s  %s\n' "$CLEAN03_SHA" "$CLEAN03_PATCH" | shasum -a 256 -c -
+          fi
+          git apply --check --whitespace=nowarn "$CLEAN03_PATCH"
+          git apply --whitespace=nowarn "$CLEAN03_PATCH"
+          echo "Applied clean-03-am-seam.patch cleanly (SHA256 verified)."
+
+          cat "$CLEAN01_PATCH" "$CLEAN02_PATCH" "$CLEAN03_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean-full.patch"
           echo "SOURCE_DIR=$RUNNER_TEMP/work/src" >> "$GITHUB_ENV"
 
       - name: Build unsigned iOS app (Release)
@@ -122,7 +134,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          RELEASE_NOTES="干净重基包（版本 0.1.8）：从纯上游 1e8deb6 (0.1.7) 起，不叠任何旧补丁。iPhone 专辑页/歌单页换成 AM iOS 26 版式——全出血头图、压底居中标题/歌手/元数据、悬浮玻璃返回与分享、玻璃 shuffle＋白播放＋收藏三钮、纯序号无缩略图列表、滚动磨砂粘性顶栏、悬浮迷你底栏（左歌词、右搜索），详情页隐藏整条标签栏；背景为 B 呼吸放大封面（同心放大＋重模糊＋慢域扭曲＋呼吸光晕）；头图动态源为 AM-only（梯队 1 完整 1:1 mp4 静音循环＋慢缩放，梯队 2 静态兜底，无动态回退静态＋B 呼吸）；歌单为去心单封面全出血＋标题旁小玻璃心徽章。播放页满屏动效为上游原版自带、未改动；不碰评论区、MV、歌单 PlaylistDetailHero 与 .styleA；iPad/Mac 分支保持上游。上游基线 1e8deb6 (0.1.7)，Coda 许可 AGPL-3.0。"
+          RELEASE_NOTES="干净重基包（版本 0.1.8）：从纯上游 1e8deb6 (0.1.7) 起，不叠任何旧补丁。iPhone 专辑页/歌单页换成 AM iOS 26 版式——全出血头图、压底居中标题/歌手/元数据、悬浮玻璃返回与分享、玻璃 shuffle＋白播放＋收藏三钮、纯序号无缩略图列表、滚动磨砂粘性顶栏、悬浮迷你底栏（左歌词、右搜索），详情页隐藏整条标签栏；背景为 B 呼吸放大封面（与头图同源同几何＋重模糊＋慢域扭曲＋呼吸光晕）；头图动态源为 AM-only（梯队 1 完整 1:1 mp4 静音循环，梯队 2 静态兜底，无动态回退静态＋B 呼吸）；歌单为去心单封面全出血＋标题旁小玻璃心徽章。clean-03 消缝：头图加高铺到操作排后面、底边长渐变融进同源背景、删除黑 scrim 暗带、头图与背景共用顶锚慢缩放，1:1 复刻 AM 无硬底边观感。播放页满屏动效为上游原版自带、未改动；不碰评论区、MV、歌单 PlaylistDetailHero 与 .styleA；iPad/Mac 分支保持上游。上游基线 1e8deb6 (0.1.7)，Coda 许可 AGPL-3.0。"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
               --title "Coda iOS V3 干净重基（AM 版式）" \
