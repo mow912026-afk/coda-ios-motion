@@ -1,0 +1,331 @@
+diff --git a/Sources/Coda/Features/Detail/AMDetailPage.swift b/Sources/Coda/Features/Detail/AMDetailPage.swift
+index 23f1d3a..24894ce 100644
+--- a/Sources/Coda/Features/Detail/AMDetailPage.swift
++++ b/Sources/Coda/Features/Detail/AMDetailPage.swift
+@@ -1,22 +1,15 @@
+ #if os(iOS)
+ import SwiftUI
+ 
+-/// iPhone 专辑/歌单详情页在 AM iOS 26 版式下的外框状态：隐藏标签栏、底部迷你播放器配件与封面流。
+-@MainActor
+-final class AMDetailChrome: ObservableObject {
+-    static let shared = AMDetailChrome()
+-    @Published private(set) var tokens: Set<UUID> = []
+-    var isActive: Bool { !tokens.isEmpty }
+-    func enter(_ token: UUID) { tokens.insert(token) }
+-    func leave(_ token: UUID) { tokens.remove(token) }
+-}
+-
++/// iPhone 专辑/歌单详情页在 AM iOS 26 版式下的外框状态。
++/// 不再用入场/离场令牌：隐藏标签栏与迷你条配件改由 IOSMainWindow 直接看导航栈顶
++/// （栈顶是专辑/歌单就隐藏，pop 掉立刻恢复），侧滑返回不会再把外面的栏漏掉。
+ private struct OpenSearchTabKey: EnvironmentKey {
+     static let defaultValue: (() -> Void)? = nil
+ }
+ 
+ extension EnvironmentValues {
+-    /// 详情页底栏右侧的搜索圆钮：切到搜索标签页。
++    /// 切到搜索标签页的动作（保留给外部注入，详情页自身不再放搜索钮）。
+     var openSearchTab: (() -> Void)? {
+         get { self[OpenSearchTabKey.self] }
+         set { self[OpenSearchTabKey.self] = newValue }
+@@ -43,14 +36,18 @@ enum AMWindowInsets {
+ /// 详情页外框的固定量（泛型视图里不能放静态存储属性，统一放这里）。
+ private enum AMDetailMetrics {
+     static let scrollSpace = "am.detail.scroll"
+-    /// 悬浮底栏的高度（52 的圆钮与迷你条 + 上下 6 的留白）。
+-    static let bottomBarHeight: CGFloat = 64
++    /// 末行让位：原生标签栏 + 迷你条配件 + 底部留白与安全区（底栏与外面同款，不再自绘）。
++    static let bottomClearance: CGFloat =
++        Theme.Layout.FloatingChrome.tabBarHeight
++        + Theme.Layout.FloatingChrome.miniPlayerHeight
++        + Theme.Layout.FloatingChrome.bottomMargin
++        + Theme.Layout.FloatingChrome.barSpacing
+ }
+ 
+ /// iPhone 专辑/歌单详情页（AM iOS 26 版式）：
+-/// 全出血头图（AM 动态封面或静态封面）+ 压底居中标题/歌手/元数据 + 悬浮玻璃返回与分享
+-/// + 玻璃 shuffle / 白播放 / 收藏三钮 + 纯序号列表 + 滚动磨砂粘性顶栏
+-/// + 悬浮迷你底栏（左歌词、右搜索），并隐藏整条标签栏。
++/// 全出血头图（AM 动态封面或静态封面）+ 压底居中标题/歌手/元数据 + 纯序号列表
++/// + 滚动磨砂粘性顶栏（只留标题）。顶钮/操作排/自绘底栏按用户要求全部删除：
++/// 返回靠侧滑，播放靠点歌行；底部与外面共用原生玻璃标签栏＋迷你条配件（AM 同款，列表从玻璃下滚过）。
+ struct AMDetailPage<More: View, Rows: View>: View {
+     let artworkURL: String?
+     /// 用来查 AM 动态封面的代表曲目（专辑取第一首）；nil 时只走静态梯队。
+@@ -72,17 +69,12 @@ struct AMDetailPage<More: View, Rows: View>: View {
+     let moreItems: () -> More
+     let rows: () -> Rows
+ 
+-    @Environment(\.dismiss) private var dismiss
+     @Environment(\.openDestination) private var openDestination
+-    @Environment(\.openSearchTab) private var openSearchTab
+-    @Environment(\.nowPlayingTransitionNamespace) private var transitionNamespace
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+     @Environment(\.scenePhase) private var scenePhase
+-    @EnvironmentObject private var player: PlayerService
+     @EnvironmentObject private var settings: SettingsManager
+     @StateObject private var motion = MotionCoverModel()
+     @State private var scrollOffset: CGFloat = 0
+-    @State private var chromeToken = UUID()
+     @State private var zoomed = false
+ 
+     init(artworkURL: String?,
+@@ -146,13 +138,12 @@ struct AMDetailPage<More: View, Rows: View>: View {
+                             Color.clear.frame(height: titleTop)
+                             titleBlock
+                                 .padding(.horizontal, 24)
+-                            actionsRow
+                             rows()
+                                 .environment(\.amDetailRows, true)
+                                 .environment(\.denseTrackRows, true)
+-                                .padding(.top, Theme.Spacing.small)
+-                            // 末行让开悬浮底栏与底部安全区。
+-                            Color.clear.frame(height: AMDetailMetrics.bottomBarHeight + bottomGap + 24)
++                                .padding(.top, 20)
++                            // 末行让开原生标签栏＋迷你条配件与底部安全区。
++                            Color.clear.frame(height: AMDetailMetrics.bottomClearance + bottomGap + 24)
+                         }
+                         .background {
+                             GeometryReader { geo in
+@@ -172,20 +163,14 @@ struct AMDetailPage<More: View, Rows: View>: View {
+                                      zoom: zoom,
+                                      settle: settle)
+             }
+-            .overlay(alignment: .bottom) {
+-                bottomBar
+-                    .padding(.bottom, bottomGap)
+-            }
+         }
+         // 整页自己铺满屏幕：头图压到状态栏下，顶部按钮与底栏按窗口安全区手动让位。
+         .ignoresSafeArea()
+         .toolbar(.hidden, for: .navigationBar)
+         .environment(\.colorScheme, .dark)
+         .onAppear {
+-            AMDetailChrome.shared.enter(chromeToken)
+             startZoom()
+         }
+-        .onDisappear { AMDetailChrome.shared.leave(chromeToken) }
+         .task(id: motionRequest) { await motion.load(motionEnabled ? motionTrack : nil) }
+     }
+ 
+@@ -272,57 +257,7 @@ struct AMDetailPage<More: View, Rows: View>: View {
+             .accessibilityLabel("我喜欢的音乐")
+     }
+ 
+-    // MARK: - 操作排
+-
+-    private var actionsRow: some View {
+-        HStack(spacing: 14) {
+-            Button(action: onShuffle) {
+-                Image(systemName: "shuffle")
+-                    .font(.system(size: 19, weight: .semibold))
+-                    .foregroundStyle(.white)
+-                    .frame(width: 54, height: 54)
+-                    .compatGlass(interactive: true, in: Circle())
+-            }
+-            .buttonStyle(.plain)
+-            .disabled(!canPlay)
+-            .opacity(canPlay ? 1 : 0.45)
+-            .accessibilityLabel("随机播放")
+-
+-            Button(action: onPlay) {
+-                HStack(spacing: 8) {
+-                    Image(systemName: "play.fill")
+-                        .font(.system(size: 18, weight: .bold))
+-                    Text("播放")
+-                        .font(.system(size: 17, weight: .semibold))
+-                }
+-                .foregroundStyle(.black)
+-                .frame(maxWidth: .infinity)
+-                .frame(height: 54)
+-                .background(Color.white, in: Capsule())
+-            }
+-            .buttonStyle(.plain)
+-            .disabled(!canPlay)
+-            .opacity(canPlay ? 1 : 0.45)
+-            .accessibilityLabel("播放全部")
+-
+-            Button(action: onToggleSaved) {
+-                Image(systemName: isSaved ? "checkmark" : "plus")
+-                    .font(.system(size: 19, weight: .semibold))
+-                    .foregroundStyle(.white)
+-                    .frame(width: 54, height: 54)
+-                    .compatGlass(interactive: true, in: Circle())
+-            }
+-            .buttonStyle(.plain)
+-            .disabled(!canSave)
+-            .opacity(canSave ? 1 : 0.45)
+-            .accessibilityLabel(isSaved ? "已收藏" : "收藏")
+-        }
+-        .padding(.horizontal, 20)
+-        .padding(.top, 16)
+-        .padding(.bottom, 6)
+-    }
+-
+-    // MARK: - 顶部玻璃按钮与粘性顶栏
++    // MARK: - 粘性顶栏（只留标题，顶钮全删）
+ 
+     private func topChrome(safeTop: CGFloat, titleTop: CGFloat) -> some View {
+         // 标题滚到顶栏底下才出磨砂粘性顶栏（AM 时机）。
+@@ -338,90 +273,14 @@ struct AMDetailPage<More: View, Rows: View>: View {
+                     .font(.system(size: 16, weight: .semibold))
+                     .foregroundStyle(.white)
+                     .lineLimit(1)
+-                    .padding(.horizontal, 64)
++                    .padding(.horizontal, 24)
+                     .frame(height: 52)
+                     .transition(.opacity)
+             }
+-            HStack(spacing: 0) {
+-                Button { dismiss() } label: {
+-                    Image(systemName: "chevron.left")
+-                        .font(.system(size: 17, weight: .semibold))
+-                        .foregroundStyle(.white)
+-                        .frame(width: 44, height: 44)
+-                        .compatGlass(interactive: true, in: Circle())
+-                }
+-                .buttonStyle(.plain)
+-                .accessibilityLabel("返回")
+-                Spacer(minLength: 8)
+-                HStack(spacing: 0) {
+-                    if let shareURL {
+-                        ShareLink(item: shareURL) {
+-                            Image(systemName: "square.and.arrow.up")
+-                                .font(.system(size: 17, weight: .semibold))
+-                                .foregroundStyle(.white)
+-                                .frame(width: 44, height: 44)
+-                        }
+-                        .accessibilityLabel("分享")
+-                    }
+-                    moreMenu
+-                }
+-                .frame(height: 44)
+-                .compatGlass(interactive: true, in: Capsule())
+-            }
+-            .padding(.horizontal, 12)
+-            .frame(height: 52)
+         }
+         .frame(height: safeTop + 52, alignment: .bottom)
+         .animation(.easeInOut(duration: 0.2), value: showsBar)
+-    }
+-
+-    @ViewBuilder
+-    private var moreMenu: some View {
+-        let base = Menu {
+-            moreItems()
+-        } label: {
+-            Image(systemName: "ellipsis")
+-                .font(.system(size: 17, weight: .semibold))
+-                .foregroundStyle(.white)
+-                .frame(width: 44, height: 44)
+-        }
+-        .accessibilityLabel("更多操作")
+-        if let platformPage {
+-            base.preparesPlatforms(of: platformPage)
+-        } else {
+-            base
+-        }
+-    }
+-
+-    // MARK: - 悬浮底栏
+-
+-    private var bottomBar: some View {
+-        HStack(spacing: 8) {
+-            Button { player.showNowPlaying = true } label: {
+-                Image(systemName: "quote.bubble")
+-                    .font(.system(size: 18, weight: .semibold))
+-                    .foregroundStyle(.white)
+-                    .frame(width: 52, height: 52)
+-                    .compatGlass(interactive: true, in: Circle())
+-            }
+-            .buttonStyle(.plain)
+-            .accessibilityLabel("歌词")
+-
+-            IOSMiniPlayerBar(presentation: .legacyOverlay, transitionNamespace: transitionNamespace)
+-                .frame(maxWidth: .infinity)
+-
+-            Button { openSearchTab?() } label: {
+-                Image(systemName: "magnifyingglass")
+-                    .font(.system(size: 18, weight: .semibold))
+-                    .foregroundStyle(.white)
+-                    .frame(width: 52, height: 52)
+-                    .compatGlass(interactive: true, in: Circle())
+-            }
+-            .buttonStyle(.plain)
+-            .accessibilityLabel("搜索")
+-        }
+-        .padding(.horizontal, 12)
+-        .padding(.vertical, 6)
++        .allowsHitTesting(false)
+     }
+ }
+ #endif
+diff --git a/Sources/Coda/Features/IOSMainWindow.swift b/Sources/Coda/Features/IOSMainWindow.swift
+index 4bc03f4..56c930d 100644
+--- a/Sources/Coda/Features/IOSMainWindow.swift
++++ b/Sources/Coda/Features/IOSMainWindow.swift
+@@ -809,8 +809,16 @@ public struct IOSMainWindow: View {
+     @StateObject private var toasts = ToastCenter.shared
+     @StateObject private var updater = IOSUpdater.shared
+     @StateObject private var artworkStore = NowPlayingArtworkStore()
+-    /// iPhone 专辑/歌单详情页（AM 版式）激活时收起标签栏、底部配件与封面流。
+-    @ObservedObject private var amChrome = AMDetailChrome.shared
++    /// 当前标签导航栈顶是否是 AM 版式详情页（专辑/歌单/雷达歌单）。
++    /// 只用来压住旧封面流与横屏 chrome；标签栏与迷你条配件不再因详情页隐藏
++    /// （AM 同款：详情页与外面共用同一条原生玻璃底栏，pop/push 都不存在泄漏）。
++    private var amDetailActive: Bool {
++        guard let last = binding(for: selectedTab).wrappedValue.last else { return false }
++        switch last {
++        case .album, .playlist, .radarPlaylist: return true
++        default: return false
++        }
++    }
+     @State private var pendingPlayerDestination: (() -> Void)?
+     @State private var destinationRouter = DestinationRouter()
+     @State private var loginRouter = ActionRouter()
+@@ -1010,7 +1018,7 @@ public struct IOSMainWindow: View {
+                 .overlay {
+                     let path = binding(for: selectedTab)
+                     Group {
+-                        if !amChrome.isActive, let page = PhoneCoverFlow.Page(tab: selectedTab, path: path.wrappedValue) {
++                        if !amDetailActive, let page = PhoneCoverFlow.Page(tab: selectedTab, path: path.wrappedValue) {
+                             PhoneCoverFlow(page: page,
+                                            previous: path.wrappedValue.isEmpty ? nil
+                                                : PhoneCoverFlow.Page(tab: selectedTab, path: path.wrappedValue.dropLast()),
+@@ -1027,7 +1035,7 @@ public struct IOSMainWindow: View {
+                                value: PhoneCoverFlow.Page(tab: selectedTab, path: path.wrappedValue) != nil)
+                 }
+                 .overlay {
+-                    if isPhoneLandscape && !amChrome.isActive {
++                    if isPhoneLandscape && !amDetailActive {
+                         // Above Cover Flow, so the bar and the back button stay put while it is
+                         // pushed in and out; while a row is up they act through it.
+                         ZStack {
+@@ -1089,7 +1097,7 @@ public struct IOSMainWindow: View {
+         }
+         .modifier(MiniPlayerAccessoryModifier(
+             transitionNamespace: nowPlayingTransition,
+-            isEnabled: !isPhoneLandscape && !amChrome.isActive
++            isEnabled: !isPhoneLandscape
+         ))
+         .environment(\.openSearchTab, openSearchTab)
+     }
+@@ -1105,7 +1113,7 @@ public struct IOSMainWindow: View {
+             // being found as the Now Playing zoom source, so the player grew out of, and
+             // shrank back into, the middle of the screen.
+             .contentMargins(.bottom, isPhoneLandscape ? LandscapeChromeBar.height : 0)
+-            .background(NativeTabBarVisibility(hidesBar: isPhoneLandscape || amChrome.isActive))
++            .background(NativeTabBarVisibility(hidesBar: isPhoneLandscape))
+     }
+ 
+     @available(iOS 26.0, *)
+@@ -1154,7 +1162,7 @@ public struct IOSMainWindow: View {
+             // Changes made under Cover Flow's own row push follow at once.
+             .onChange(of: selectedTab) { pagerTab = $0 }
+ 
+-            if !isPhoneLandscape && !amChrome.isActive {
++            if !isPhoneLandscape {
+                 GlassTabBar(items: IOSTab.barItems, selection: tabSelection, onReselect: popToRoot)
+                     .frame(height: Theme.Layout.FloatingChrome.tabBarHeight)
+                     .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
