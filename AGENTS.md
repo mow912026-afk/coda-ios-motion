@@ -60,7 +60,7 @@
 ## 3. 产品与用户红线（用户已拍板，严禁擅自翻案）
 
 - **不改评论区**（用户原话“评论就这样……放着”）；**MV 暂缓不写代码**（MV 调研结论只作备查）；**绝不碰 Mac `/Applications/Coda.app`**（保持 `0.1.7` / `1`）。
-- **播放页保留 Build 9 用户真机夸“动效很棒”的整页满版动效**：`NowPlayingView` 的 `NowPlayingMotionCover` 满版铺到状态栏与底边（`.ignoresSafeArea()`），**不能退回 V1 的封面方框内动效**；`squareCoverMode` 默认 `false`（属性定义保留在 `NowPlayingMotionCover.swift` 且默认值必须为 `false`），**播放页与专辑页都不传 `squareCoverMode: true`**。不擅自改 `NowPlayingView.swift` 与 `NowPlayingMotionCover.swift` 的视觉表现。（干净重基下纯上游播放页无 Build9 动效；若主人仍要满版动效需作为干净组件单独重加并先确认。）
+- **播放页保留整页满版动效（上游原版自带，Build 9 用户真机夸“动效很棒”）**：`NowPlayingView` overlay `NowPlayingMotionCover` 满版铺到状态栏与底边（组件自带 `.ignoresSafeArea()`），**不能退回 V1 的封面方框内动效**；`squareCoverMode` 默认 `false`（该开关系历史补丁所加；纯上游无此开关、本就满版），**播放页与专辑页都不传 `squareCoverMode: true`**。不擅自改 `NowPlayingView.swift` 与 `NowPlayingMotionCover.swift` 的视觉表现。**干净重基下满屏动效天然保留、无需重加。**
 - **歌单页不动**：不改 `Sources/Coda/Features/Detail/PlaylistDetailHero.swift`（`PlaylistSearchBar`、`PlaylistDetailHero`、`PlaylistPrimaryActions` 三个 struct 本体都在这一个文件里）。
 - **`.styleA` 原有背景逻辑不动**（专辑页深色延伸走独立新增代码路径）。
 - **专辑页/歌单页当前定稿＝主人新拍板的 AM iOS26 版式**（全出血头图＋压底居中标题/歌手/元数据＋悬浮玻璃返回/分享…＋玻璃 shuffle/白播放/收藏＋纯序号无缩略图列表＋悬浮迷你底栏左歌词右搜索＋详情页隐藏标签栏＋滚动磨砂粘性顶栏；歌单＝去心单封面全出血＋标题旁小玻璃心徽章），背景＝B 呼吸放大封面；动态源＝AM-only。**包1 因在 Build13 上叠加致重叠被推翻；干净重基须只保留想要的层、旧沉浸/封面流/旧迷你条覆盖层一律不带。** 历史 Build 10/11/12/13 版式说明仅作演进备查，不再是要恢复的目标。
