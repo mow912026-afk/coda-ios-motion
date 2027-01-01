@@ -92,7 +92,7 @@ index cee5fbd..6902b92 100644
                          .clipped()
                      }
 +                    // 滚过头图后向同源平均色沉降（留 15% 模糊纹理，不死平）；静止时 opacity=0。
-+                    Color(result.meanColor)
++                    result.meanColor
 +                        .opacity(settle * 0.85)
 +                        .frame(width: proxy.size.width, height: proxy.size.height)
 +                        .allowsHitTesting(false)
@@ -132,7 +132,7 @@ index 31289cd..23f1d3a 100644
 @@ -166,7 +169,8 @@ struct AMDetailPage<More: View, Rows: View>: View {
              .background {
                  AMBreathingBackdrop(artworkURL: artworkURL?.resizedImageURL(512),
-                                      aspect: proxy.size.height / width,
+                                     aspect: proxy.size.height / width,
 -                                     zoom: zoom)
 +                                     zoom: zoom,
 +                                     settle: settle)

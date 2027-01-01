@@ -89,7 +89,7 @@ jobs:
 
           CLEAN04_PATCH="$GITHUB_WORKSPACE/patches/clean-04-glow-settle.patch"
           test -s "$CLEAN04_PATCH"
-          CLEAN04_SHA="6fe0d1643bc9fad6fdc013aa94bde604588bd7454d40871fa1f71d8446cf738b"
+          CLEAN04_SHA="82f4cd4935020ff8f9775b7c111b63109069fa91599b6aba701a1d6991eb6125"
           if command -v sha256sum >/dev/null 2>&1; then
             printf '%s  %s\n' "$CLEAN04_SHA" "$CLEAN04_PATCH" | sha256sum -c -
           else
