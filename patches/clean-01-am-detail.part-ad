@@ -1,0 +1,330 @@
++                },
++                onToggleSaved: { toggleSubscribe(detail) },
++                moreItems: { playlistMoreItems(detail) },
++                rows: { playlistRows(detail, tracks: filteredTracks) }
++            )
++            .sheet(isPresented: $showFullDescription) { descriptionSheet(detail) }
++        } else if model.isLoading {
++            AMDetailPage(artworkURL: nil, motionTrack: nil, title: "", subtitle: "", avatarURL: nil,
++                         metadataText: "", onPlay: {}, onShuffle: {}, onToggleSaved: {},
++                         moreItems: { EmptyView() },
++                         rows: { MusicLibraryLoadingView() })
++        } else {
++            ScenePreservingScrollView {
++                VStack(alignment: .leading, spacing: Theme.Spacing.section) {
++                    if isOffline {
++                        EmptyStateView(icon: "music.note.list", title: "联网后载入歌曲")
++                            .frame(minHeight: 400)
++                    } else {
++                        ErrorStateView(message: model.errorMessage ?? String(localized: "无法加载歌单，请重试")) {
++                            Task { await loadPlaylist() }
++                        }
++                        .frame(minHeight: 400)
++                    }
++                    PlayerClearanceSpacer()
++                }
++            }
++        }
++    }
++
++    /// "我喜欢的音乐"用首曲的专辑封面（去心单封面 + 标题旁小玻璃心），其余歌单用服务端封面。
++    private func amArtworkURL(_ detail: PlaylistDetail) -> String? {
++        guard isLikedPlaylist else { return detail.coverURL }
++        return (model.tracks.first ?? playable.first)?.album.picUrl
++    }
++
++    @ViewBuilder
++    private func playlistRows(_ detail: PlaylistDetail, tracks: [Track]) -> some View {
++        if !tracks.isEmpty {
++            TrackListView(tracks: tracks, style: .full, showsRowSeparators: true,
++                          source: detail.playSource,
++                          context: .playlist(id: playlistID, name: detail.name),
++                          playbackQueue: playable,
++                          removableFromPlaylistID: isOwnPlaylist ? playlistID : nil,
++                          onRemoved: { track in Task { await model.remove(track) } },
++                          recommendationContext: recommendationContext,
++                          onRecommendationReduced: { model.replaceRecommendation($0, with: $1) })
++        }
++        playlistStatus(detail)
++    }
++    #endif
++
+     @ViewBuilder
+     private func playlistStatus(_ detail: PlaylistDetail) -> some View {
+         if model.isLoading || model.isLoadingMore {
+@@ -350,54 +437,61 @@ struct PlaylistDetailView: View {
+     }
+     private func playlistMoreMenu(_ detail: PlaylistDetail) -> some View {
+         Menu {
+-                if let description = detail.description, !description.isEmpty {
+-                    Button { showFullDescription = true } label: {
+-                        Label("歌单简介", systemImage: "text.alignleft")
+-                    }
+-                }
+-                if isLikedPlaylist, provider.supports(.intelligenceList) {
+-                    Button(action: startHeartbeat) { Label("心动", systemImage: "waveform.path.ecg") }
+-                        .disabled(playable.isEmpty)
+-                }
+-            if isOwnPlaylist, !isLikedPlaylist, provider.supportsPlaylistRename {
+-                Button("重命名歌单") {
+-                    playlistName = detail.name
+-                    showRename = true
+-                }
+-                .disabled(isRenaming || isDeleting)
+-            }
+-            if isOwnPlaylist, !isLikedPlaylist, provider.supports(.playlistDeletion) {
+-                Button("删除歌单", role: .destructive) { confirmDelete = true }
+-                    .disabled(isDeleting)
+-            }
+-            Menu {
+-                Picker("排序方式", selection: $model.sortOrder) {
+-                    ForEach(PlaylistTrackSort.allCases, id: \.self) { order in
+-                        Text(LocalizedStringKey(order.rawValue)).tag(order)
+-                    }
+-                }
+-                .pickerStyle(.inline)
+-                .labelsHidden()
+-            } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
+-            DownloadCollectionButton(tracks: model.tracks, owner: "playlist:\(playlistID)", name: detail.name,
+-                                     enabled: model.canDownloadAll, menuPresentation: true)
++            playlistMoreItems(detail)
+         } label: {
+             PlaylistMoreLabel()
+         }
+-        .sheet(isPresented: $showFullDescription) {
+-            ScenePreservingScrollView {
+-                Text(detail.description ?? "")
+-                    .padding(Theme.Spacing.page)
+-                    .frame(maxWidth: .infinity, alignment: .leading)
+-            }
+-            #if os(iOS)
+-            .presentationDetents([.medium, .large])
+-            #endif
+-        }
++        .sheet(isPresented: $showFullDescription) { descriptionSheet(detail) }
+         .accessibilityLabel("更多操作")
+         .accessibilityIdentifier("playlistMoreActions")
+     }
+ 
++    @ViewBuilder
++    private func playlistMoreItems(_ detail: PlaylistDetail) -> some View {
++        if let description = detail.description, !description.isEmpty {
++            Button { showFullDescription = true } label: {
++                Label("歌单简介", systemImage: "text.alignleft")
++            }
++        }
++        if isLikedPlaylist, provider.supports(.intelligenceList) {
++            Button(action: startHeartbeat) { Label("心动", systemImage: "waveform.path.ecg") }
++                .disabled(playable.isEmpty)
++        }
++        if isOwnPlaylist, !isLikedPlaylist, provider.supportsPlaylistRename {
++            Button("重命名歌单") {
++                playlistName = detail.name
++                showRename = true
++            }
++            .disabled(isRenaming || isDeleting)
++        }
++        if isOwnPlaylist, !isLikedPlaylist, provider.supports(.playlistDeletion) {
++            Button("删除歌单", role: .destructive) { confirmDelete = true }
++                .disabled(isDeleting)
++        }
++        Menu {
++            Picker("排序方式", selection: $model.sortOrder) {
++                ForEach(PlaylistTrackSort.allCases, id: \.self) { order in
++                    Text(LocalizedStringKey(order.rawValue)).tag(order)
++                }
++            }
++            .pickerStyle(.inline)
++            .labelsHidden()
++        } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
++        DownloadCollectionButton(tracks: model.tracks, owner: "playlist:\(playlistID)", name: detail.name,
++                                 enabled: model.canDownloadAll, menuPresentation: true)
++    }
++
++    private func descriptionSheet(_ detail: PlaylistDetail) -> some View {
++        ScenePreservingScrollView {
++            Text(detail.description ?? "")
++                .padding(Theme.Spacing.page)
++                .frame(maxWidth: .infinity, alignment: .leading)
++        }
++        #if os(iOS)
++        .presentationDetents([.medium, .large])
++        #endif
++    }
++
+     /// Gray tracks resolve from other sources, so every track is playable.
+     private var playable: [Track] { model.orderedTracks }
+ 
+diff --git a/Sources/Coda/Features/IOSMainWindow.swift b/Sources/Coda/Features/IOSMainWindow.swift
+index ba2c121..4bc03f4 100644
+--- a/Sources/Coda/Features/IOSMainWindow.swift
++++ b/Sources/Coda/Features/IOSMainWindow.swift
+@@ -809,6 +809,8 @@ public struct IOSMainWindow: View {
+     @StateObject private var toasts = ToastCenter.shared
+     @StateObject private var updater = IOSUpdater.shared
+     @StateObject private var artworkStore = NowPlayingArtworkStore()
++    /// iPhone 专辑/歌单详情页（AM 版式）激活时收起标签栏、底部配件与封面流。
++    @ObservedObject private var amChrome = AMDetailChrome.shared
+     @State private var pendingPlayerDestination: (() -> Void)?
+     @State private var destinationRouter = DestinationRouter()
+     @State private var loginRouter = ActionRouter()
+@@ -1008,7 +1010,7 @@ public struct IOSMainWindow: View {
+                 .overlay {
+                     let path = binding(for: selectedTab)
+                     Group {
+-                        if let page = PhoneCoverFlow.Page(tab: selectedTab, path: path.wrappedValue) {
++                        if !amChrome.isActive, let page = PhoneCoverFlow.Page(tab: selectedTab, path: path.wrappedValue) {
+                             PhoneCoverFlow(page: page,
+                                            previous: path.wrappedValue.isEmpty ? nil
+                                                : PhoneCoverFlow.Page(tab: selectedTab, path: path.wrappedValue.dropLast()),
+@@ -1025,7 +1027,7 @@ public struct IOSMainWindow: View {
+                                value: PhoneCoverFlow.Page(tab: selectedTab, path: path.wrappedValue) != nil)
+                 }
+                 .overlay {
+-                    if isPhoneLandscape {
++                    if isPhoneLandscape && !amChrome.isActive {
+                         // Above Cover Flow, so the bar and the back button stay put while it is
+                         // pushed in and out; while a row is up they act through it.
+                         ZStack {
+@@ -1087,8 +1089,9 @@ public struct IOSMainWindow: View {
+         }
+         .modifier(MiniPlayerAccessoryModifier(
+             transitionNamespace: nowPlayingTransition,
+-            isEnabled: !isPhoneLandscape
++            isEnabled: !isPhoneLandscape && !amChrome.isActive
+         ))
++        .environment(\.openSearchTab, openSearchTab)
+     }
+ 
+     #if compiler(>=6.2)
+@@ -1102,7 +1105,7 @@ public struct IOSMainWindow: View {
+             // being found as the Now Playing zoom source, so the player grew out of, and
+             // shrank back into, the middle of the screen.
+             .contentMargins(.bottom, isPhoneLandscape ? LandscapeChromeBar.height : 0)
+-            .background(NativeTabBarVisibility(hidesBar: isPhoneLandscape))
++            .background(NativeTabBarVisibility(hidesBar: isPhoneLandscape || amChrome.isActive))
+     }
+ 
+     @available(iOS 26.0, *)
+@@ -1151,7 +1154,7 @@ public struct IOSMainWindow: View {
+             // Changes made under Cover Flow's own row push follow at once.
+             .onChange(of: selectedTab) { pagerTab = $0 }
+ 
+-            if !isPhoneLandscape {
++            if !isPhoneLandscape && !amChrome.isActive {
+                 GlassTabBar(items: IOSTab.barItems, selection: tabSelection, onReselect: popToRoot)
+                     .frame(height: Theme.Layout.FloatingChrome.tabBarHeight)
+                     .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
+@@ -1326,6 +1329,13 @@ public struct IOSMainWindow: View {
+         path.wrappedValue = destinations
+     }
+ 
++    /// 详情页底栏右侧的搜索圆钮：收起播放页并切到"探索"标签页。
++    private func openSearchTab() {
++        player.showNowPlaying = false
++        guard selectedTab != .search else { return }
++        tabSelection.wrappedValue = .search
++    }
++
+     @ViewBuilder
+     private func tabStack<Content: View>(
+         _ tab: IOSTab,
+diff --git a/Sources/Coda/Features/Shared/TrackList.swift b/Sources/Coda/Features/Shared/TrackList.swift
+index 1219757..e9b5438 100644
+--- a/Sources/Coda/Features/Shared/TrackList.swift
++++ b/Sources/Coda/Features/Shared/TrackList.swift
+@@ -58,6 +58,15 @@ extension EnvironmentValues {
+     }
+ }
+ 
++private struct AMDetailRowsKey: EnvironmentKey { static let defaultValue = false }
++extension EnvironmentValues {
++    /// iPhone 专辑/歌单详情页（AM 版式）的纯序号行：无缩略图、显示序号、尾部只有"…"菜单。
++    var amDetailRows: Bool {
++        get { self[AMDetailRowsKey.self] }
++        set { self[AMDetailRowsKey.self] = newValue }
++    }
++}
++
+ private struct TrackVersionsKey: EnvironmentKey {
+     static let defaultValue: [Int: [AggregateSearch.Hit<Track>]] = [:]
+ }
+@@ -117,6 +126,7 @@ struct TrackRow: View {
+     @ScaledMetric(relativeTo: .body) private var denseArtworkSize: CGFloat = Theme.Layout.denseTrackArtworkSize
+     @ScaledMetric(relativeTo: .body) private var denseRowHeight: CGFloat = Theme.Layout.denseTrackRowHeight
+     @Environment(\.denseTrackRows) private var denseRows
++    @Environment(\.amDetailRows) private var amDetailRows
+     @Environment(\.trackVersions) private var trackVersions
+     @Environment(\.showsTrackPlatformMarks) private var showsPlatformMarks
+     @ScaledMetric(relativeTo: .body) private var compactAlbumRowHeight: CGFloat = 50
+@@ -171,7 +181,7 @@ struct TrackRow: View {
+     private var needsNetwork: Bool { downloadState.needsNetwork }
+     private var showsArtwork: Bool {
+         #if os(iOS)
+-        return true
++        return !amDetailRows
+         #else
+         return style != .albumTrack
+         #endif
+@@ -180,7 +190,7 @@ struct TrackRow: View {
+     private var hidesLeadingIndex: Bool {
+         if chartRank != nil { return true }
+         #if os(iOS)
+-        return !highlightsTopRanks
++        return !(highlightsTopRanks || amDetailRows)
+         #else
+         return !highlightsTopRanks
+         #endif
+@@ -254,8 +264,13 @@ struct TrackRow: View {
+             }
+ 
+             if showsTrailingActions {
+-                likeAndDuration
+-                    .padding(.leading, Theme.Spacing.control)
++                if amDetailRows {
++                    amTrailingMenu
++                        .padding(.leading, Theme.Spacing.control)
++                } else {
++                    likeAndDuration
++                        .padding(.leading, Theme.Spacing.control)
++                }
+             }
+         }
+         .padding(.horizontal, Theme.Layout.trackRowHorizontalInset)
+@@ -501,6 +516,20 @@ struct TrackRow: View {
+         }
+     }
+ 
++    /// AM 版式详情页的行尾：只有一个"…"菜单（播放、下一首、收藏等沿用长按菜单的全部条目）。
++    private var amTrailingMenu: some View {
++        Menu {
++            contextMenuItems
++        } label: {
++            Image(systemName: "ellipsis")
++                .font(.system(size: 15, weight: .semibold))
++                .foregroundStyle(.secondary)
++                .frame(width: 32, height: 32)
++                .contentShape(Rectangle())
++        }
++        .accessibilityLabel("更多操作")
++    }
++
+     @ViewBuilder
+     private func chartMovement(rank: Int) -> some View {
+         if let ratio = chartGrowthRatio, ratio.isFinite {
+@@ -924,6 +953,7 @@ struct TrackListView: View {
+     // Playback state belongs to TrackRow; the list only starts playback.
+     private let player = PlayerService.shared
+     var libraryLayout = MusicLibraryTrackLayout()
++    @Environment(\.amDetailRows) private var amDetailRows
+ 
+     private var showsColumnSeparator: Bool {
+         libraryLayout.usesPanel && style == .likedMusic && columns == 2 && tracks.count > 1
+@@ -1044,6 +1074,7 @@ struct TrackListView: View {
+ 
+     private var separatorLeadingInset: CGFloat {
+         #if os(iOS)
++        if amDetailRows { return Theme.Layout.trackRowHorizontalInset + 28 + Theme.Spacing.control }
+         return Theme.Layout.trackRowHorizontalInset + Theme.Layout.trackArtworkSize * UIFontMetrics(forTextStyle: .body).scaledValue(for: 1) + Theme.Spacing.control
+         #else
+         return 10 + 48 + 12
