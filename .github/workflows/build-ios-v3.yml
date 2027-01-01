@@ -116,9 +116,10 @@ jobs:
               "$GITHUB_WORKSPACE/patches/clean-06-final-night.part-ab" \
               "$GITHUB_WORKSPACE/patches/clean-06-final-night.part-ac" \
               "$GITHUB_WORKSPACE/patches/clean-06-final-night.part-ad" \
-              "$GITHUB_WORKSPACE/patches/clean-06-final-night.part-ae" > "$CLEAN06_PATCH"
+              "$GITHUB_WORKSPACE/patches/clean-06-final-night.part-ae" \
+              "$GITHUB_WORKSPACE/patches/clean-06-final-night.part-af" > "$CLEAN06_PATCH"
           test -s "$CLEAN06_PATCH"
-          CLEAN06_SHA="b8eb9fa45ed72d85c8dd7bff05866c7fcd9065dd0dc3be5501136a3fda27c0c5"
+          CLEAN06_SHA="b887388f925d689dbd34a468138f0c3767d03b134b620291220722c6c92f5321"
           if command -v sha256sum >/dev/null 2>&1; then
             printf '%s  %s\n' "$CLEAN06_SHA" "$CLEAN06_PATCH" | sha256sum -c -
           else
