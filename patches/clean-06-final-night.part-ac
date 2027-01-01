@@ -1,0 +1,1370 @@
+diff --git a/Sources/Coda/DesignSystem/RubyText.swift b/Sources/Coda/DesignSystem/RubyText.swift
+index 71ac7db..bb36ae8 100644
+--- a/Sources/Coda/DesignSystem/RubyText.swift
++++ b/Sources/Coda/DesignSystem/RubyText.swift
+@@ -11,6 +11,10 @@ enum RubyAttributedString {
+         var rubyScale: CGFloat
+         var alignment: NSTextAlignment
+         var rounded: Bool
++        /// Extra spacing inside a wrapped line (points ratio of `size`). Both
++        /// `lineSpacing` and `paragraphSpacing` use it so manual `\n` breaks and
++        /// Core Text soft wraps share the exact same line-to-line distance.
++        var lineSpacingRatio: CGFloat = 0
+     }
+ 
+     /// `alphas` carries one opacity per character of the base text, for the
+@@ -28,6 +32,8 @@ enum RubyAttributedString {
+         // just leaves a dead band above the text.
+         let paragraph = NSMutableParagraphStyle()
+         paragraph.alignment = style.alignment
++        paragraph.lineSpacing = style.size * style.lineSpacingRatio
++        paragraph.paragraphSpacing = style.size * style.lineSpacingRatio
+ 
+         let baseAttributes: [NSAttributedString.Key: Any] = [
+             .font: baseFont,
+@@ -38,6 +44,12 @@ enum RubyAttributedString {
+         let output = NSMutableAttributedString()
+         var cursor = 0
+         for segment in segments {
++            // Standalone newline segments break lines without consuming a base
++            // character position in `alphas` / karaoke timing.
++            if segment.ruby == nil, segment.text == "\n" {
++                output.append(NSAttributedString(string: "\n", attributes: baseAttributes))
++                continue
++            }
+             let start = cursor
+             cursor += segment.text.count
+             let span = alphas.map { a in (start..<cursor).map { $0 < a.count ? a[$0] : 1 } }
+@@ -98,7 +110,7 @@ enum RubyAttributedString {
+         return piece
+     }
+ 
+-    private static func font(
++    static func font(
+         _ size: CGFloat, _ weight: PlatformFont.Weight, _ rounded: Bool
+     ) -> PlatformFont {
+         let base = PlatformFont.systemFont(ofSize: size, weight: weight)
+@@ -157,6 +169,7 @@ struct RubyText: View, Animatable {
+     private var alignment: NSTextAlignment
+     private var rounded: Bool
+     private var alphas: [Double]?
++    private var lineSpacingRatio: CGFloat
+ 
+     init(
+         segments: [RubySegment],
+@@ -167,7 +180,8 @@ struct RubyText: View, Animatable {
+         rubyScale: CGFloat = 0.5,
+         alignment: NSTextAlignment = .left,
+         rounded: Bool = false,
+-        alphas: [Double]? = nil
++        alphas: [Double]? = nil,
++        lineSpacingRatio: CGFloat = 0
+     ) {
+         self.segments = segments
+         self.size = size
+@@ -178,6 +192,7 @@ struct RubyText: View, Animatable {
+         self.alignment = alignment
+         self.rounded = rounded
+         self.alphas = alphas
++        self.lineSpacingRatio = lineSpacingRatio
+     }
+ 
+     /// The glyphs are drawn by hand, so SwiftUI cannot interpolate them the way
+@@ -201,7 +216,8 @@ struct RubyText: View, Animatable {
+             rubyColor: PlatformColor(rubyColor),
+             rubyScale: rubyScale,
+             alignment: alignment,
+-            rounded: rounded
++            rounded: rounded,
++            lineSpacingRatio: lineSpacingRatio
+         )
+         let attributed = RubyAttributedString.make(segments, style: style, alphas: alphas)
+ 
+@@ -286,3 +302,234 @@ private extension PlatformColor {
+         withAlphaComponent(cgColor.alpha * CGFloat(level))
+     }
+ }
++
++
++/// Balanced line breaking for long lyrics (AMLL-style even line lengths).
++///
++/// Produces `RubySegment`s with standalone `"\n"` segments inserted at chosen
++/// break points. The base text (ignoring those `"\n"` segments) is byte-for-byte
++/// identical to `base`, so karaoke timings and `alphas` keep matching character
++/// positions while static `RubyText` and `KaraokeGlyphRenderer` wrap identically.
++enum LyricBalancedLayout {
++    /// Leading between the rows of one wrapped lyric line (Mac v3 / AMLL rule).
++    /// Single authority: the column owns the gap between separate lines.
++    static let lineSpacingRatio: CGFloat = 0.075
++    private static let cacheLock = NSLock()
++
++    private struct Token {
++        let text: String
++        let ruby: String?
++        let utf16Start: Int
++        /// Boundary right after this token.
++        let afterChar: String
++    }
++
++    private struct CacheKey: Hashable {
++        let signature: String
++        let size: CGFloat
++        let weightRaw: CGFloat
++        let rounded: Bool
++        let maxWidth: Int
++    }
++
++    private static var cache: [CacheKey: [RubySegment]] = [:]
++
++    static func segments(base: [RubySegment], size: CGFloat, weight: PlatformFont.Weight,
++                         rounded: Bool, maxWidth: CGFloat) -> [RubySegment] {
++        guard maxWidth.isFinite, maxWidth > 40, !base.isEmpty else { return base }
++        let plainText = base.map(\.text).joined()
++        guard plainText.count >= 6 else { return base }
++
++        let key = CacheKey(
++            signature: plainText + "\u{1}" + base.map { ($0.ruby ?? "") }.joined(separator: "\u{2}"),
++            size: size,
++            weightRaw: weight.rawValue,
++            rounded: rounded,
++            maxWidth: Int(maxWidth.rounded(.down))
++        )
++        cacheLock.lock()
++        if let cached = cache[key] {
++            cacheLock.unlock()
++            return cached
++        }
++        cacheLock.unlock()
++
++        let result = compute(base: base, size: size, weight: weight, rounded: rounded, maxWidth: key.maxWidth == 0 ? maxWidth : CGFloat(key.maxWidth))
++
++        cacheLock.lock()
++        if cache.count >= 256 { cache.removeAll(keepingCapacity: true) }
++        cache[key] = result
++        cacheLock.unlock()
++        return result
++    }
++
++    private static func compute(base: [RubySegment], size: CGFloat, weight: PlatformFont.Weight,
++                                rounded: Bool, maxWidth: CGFloat) -> [RubySegment] {
++        let font = RubyAttributedString.font(size, weight, rounded)
++        let attrs: [NSAttributedString.Key: Any] = [.font: font]
++
++        // Tokenize: ruby runs stay whole; Latin words stay whole (trailing space
++        // attached to the word so breaks never start a line with a space).
++        var tokens: [Token] = []
++        var utf16Pos = 0
++        func measure(_ s: String) -> CGFloat {
++            CGFloat((s as NSString).size(withAttributes: attrs).width)
++        }
++        for segment in base {
++            if let ruby = segment.ruby, !ruby.isEmpty {
++                tokens.append(Token(text: segment.text, ruby: ruby, utf16Start: utf16Pos, afterChar: String(segment.text.last ?? " ")))
++                utf16Pos += (segment.text as NSString).length
++                continue
++            }
++            var current = ""
++            var currentStart = utf16Pos
++            var currentIsLatinWord = false
++            func flush() {
++                guard !current.isEmpty else { return }
++                tokens.append(Token(text: current, ruby: nil, utf16Start: currentStart, afterChar: String(current.last ?? " ")))
++                utf16Pos += (current as NSString).length
++                current = ""
++            }
++            for ch in segment.text {
++                if ch == "\n" || ch == "\r" {
++                    flush()
++                    continue
++                }
++                if ch.isWhitespace {
++                    if current.isEmpty {
++                        // Keep leading space inside its own token; DP never breaks before it.
++                        tokens.append(Token(text: String(ch), ruby: nil, utf16Start: utf16Pos, afterChar: " "))
++                        utf16Pos += (String(ch) as NSString).length
++                    } else {
++                        current.append(ch)
++                        flush()
++                    }
++                    continue
++                }
++                let isLatinPart = ch.isASCII && (ch.isLetter || ch.isNumber || ch == "'" || ch == "’" || ch == "-" || ch == "&")
++                if isLatinPart {
++                    if current.isEmpty {
++                        currentStart = utf16Pos
++                        currentIsLatinWord = true
++                    } else if !currentIsLatinWord {
++                        flush()
++                        currentStart = utf16Pos
++                        currentIsLatinWord = true
++                    }
++                    current.append(ch)
++                } else {
++                    flush()
++                    currentStart = utf16Pos
++                    currentIsLatinWord = false
++                    current.append(ch)
++                    flush()
++                }
++            }
++            flush()
++        }
++
++        let n = tokens.count
++        guard n > 1 else { return base }
++        var prefixWidth = [CGFloat](repeating: 0, count: n + 1)
++        for i in 0..<n {
++            prefixWidth[i + 1] = prefixWidth[i] + measure(tokens[i].text)
++        }
++        let limit = max(40, maxWidth - 4)
++        // Fits on one line already -> keep untouched.
++        if prefixWidth[n] <= limit { return base }
++
++        // Word boundaries from CFStringTokenizer (built-in Chinese/English segmentation).
++        let plainJoined = tokens.map(\.text).joined()
++        let cfJoined = plainJoined as CFString
++        let cfLength = CFStringGetLength(cfJoined)
++        var wordStarts = Set<Int>()
++        if cfLength > 0 {
++            let tokenizer = CFStringTokenizerCreate(nil, cfJoined, CFRangeMake(0, cfLength), kCFStringTokenizerUnitWord, nil)
++            while !CFStringTokenizerAdvanceToNextToken(tokenizer).isEmpty {
++                let range = CFStringTokenizerGetCurrentTokenRange(tokenizer)
++                if range.location != kCFNotFound { wordStarts.insert(range.location) }
++            }
++        }
++
++        let noBreakOpeners = Set("“‘「『（《([{")
++        let noStartClosers = Set("，。！？、；：,.!?;:)）]】》」』”’%")
++        let preferBreakAfter = Set("，。！？、；：,.!?;”’」』）》）)")
++
++        func breakPenalty(before index: Int) -> CGFloat {
++            guard index > 0, index < n else { return 0 }
++            let prevTail = tokens[index - 1].afterChar
++            let nextHead = tokens[index].text.first.map(String.init) ?? ""
++            if noBreakOpeners.contains(prevTail) { return limit * limit * 50 }
++            if noStartClosers.contains(nextHead) { return limit * limit * 50 }
++            if preferBreakAfter.contains(prevTail) { return -limit * limit * 0.06 }
++            if tokens[index - 1].text.contains(" ") { return 0 } // after a space = clean word break
++            if wordStarts.contains(tokens[index].utf16Start) { return limit * limit * 0.04 }
++            return limit * limit * 0.45 // mid-word CJK cut discouraged
++        }
++
++        // Precompute penalty table (n <= ~120, O(n) memory).
++        var penalties = [CGFloat](repeating: 0, count: n + 1)
++        for i in 1..<n { penalties[i] = breakPenalty(before: i) }
++
++        let target = maxWidth * 0.88
++        var dp = [CGFloat](repeating: .infinity, count: n + 1)
++        var prev = [Int](repeating: 0, count: n + 1)
++        dp[0] = 0
++        for j in 1...n {
++            var i = j - 1
++            while i >= 0 {
++                let w = prefixWidth[j] - prefixWidth[i]
++                // Single oversized token may occupy its own line.
++                if w > limit && j - i > 1 {
++                    if prefixWidth[i + 1] - prefixWidth[i] <= limit { break }
++                    i -= 1
++                    continue
++                }
++                if dp[i].isFinite {
++                    let diff = target - w
++                    let fillWeight: CGFloat = j == n ? 0.45 : 1.0
++                    let cost = diff * diff * fillWeight + penalties[i]
++                    if dp[i] + cost < dp[j] {
++                        dp[j] = dp[i] + cost
++                        prev[j] = i
++                    }
++                }
++                i -= 1
++            }
++        }
++        guard dp[n].isFinite else { return base }
++
++        var breaks = Set<Int>()
++        var cursor = n
++        while cursor > 0 {
++            let p = prev[cursor]
++            if p > 0 { breaks.insert(p) }
++            cursor = p
++        }
++        guard !breaks.isEmpty else { return base }
++
++        // Rebuild segments, merging adjacent plain text runs and keeping ruby runs intact.
++        var out: [RubySegment] = []
++        var pendingText = ""
++        func flushPending() {
++            guard !pendingText.isEmpty else { return }
++            out.append(RubySegment(pendingText))
++            pendingText = ""
++        }
++        for (idx, token) in tokens.enumerated() {
++            if breaks.contains(idx) {
++                flushPending()
++                out.append(RubySegment("\n"))
++            }
++            if let ruby = token.ruby {
++                flushPending()
++                out.append(RubySegment(token.text, ruby: ruby))
++            } else {
++                pendingText += token.text
++            }
++        }
++        flushPending()
++        return out
++    }
++
++}
+diff --git a/Sources/Coda/Features/Pages/SettingsView.swift b/Sources/Coda/Features/Pages/SettingsView.swift
+index 2255773..364585d 100644
+--- a/Sources/Coda/Features/Pages/SettingsView.swift
++++ b/Sources/Coda/Features/Pages/SettingsView.swift
+@@ -220,11 +220,17 @@ private struct GeneralSettingsPage: View {
+             }
+             if UIDevice.current.userInterfaceIdiom == .phone {
+                 Section {
+-                    toggle("动态封面", detail: "用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页大封面中全屏显示", isOn: $settings.motionCoverEnabled)
++                    toggle("动态封面", detail: "播放页大封面全屏显示动态视频；梯队锁死：Apple Music 第一、网易云第二、QQ 第三", isOn: $settings.motionCoverEnabled)
++                    Picker("背景律动强度", selection: $settings.backgroundMotionIntensity) {
++                        ForEach(BackgroundMotionIntensity.allCases) { intensity in
++                            Text(intensity.title).tag(intensity)
++                        }
++                    }
++                    .pickerStyle(.segmented)
+                 } header: {
+                     Text("实验性功能")
+                 } footer: {
+-                    Text("每张专辑的视频约 10 MB，仅下载一次，低数据模式下不下载。匹配不到时显示静态封面。")
++                    Text("平静：原版观感，不跟鼓点；律动：鼓点硬起音的 iOS 调教；跟拍：整屏重锤、透镜锁拍与涟漪，比原版更激烈更整齐。低电量、发热或系统减弱动态时自动落回平静。动态视频每张约 10 MB，仅下载一次，低数据模式下不下载；Apple Music 取不到才依次落网易云、QQ。")
+                 }
+             }
+         }
+diff --git a/Sources/Coda/Features/Player/AppleMusicLyricsColumn.swift b/Sources/Coda/Features/Player/AppleMusicLyricsColumn.swift
+index 44624fc..8d252fe 100644
+--- a/Sources/Coda/Features/Player/AppleMusicLyricsColumn.swift
++++ b/Sources/Coda/Features/Player/AppleMusicLyricsColumn.swift
+@@ -45,8 +45,22 @@ extension EnvironmentValues {
+ 
+ /// Playback following uses the MeloX line-position cascade. The native scroll
+ /// view still owns browsing, hit testing and accessibility.
++/// A stretch with nothing sung between two lines. The dots stand in for the
++/// line that follows it while the stretch lasts.
++struct LyricInterlude: Equatable {
++    let start: TimeInterval
++    let end: TimeInterval
++}
++
+ struct AppleMusicLyricsColumn: View {
+     let lyrics: ParsedLyrics
++    /// Gaps long enough that nothing is sung, keyed by the line that follows them.
++    private let interludes: [Int: LyricInterlude]
++
++    init(lyrics: ParsedLyrics) {
++        self.lyrics = lyrics
++        self.interludes = Self.interludes(in: lyrics)
++    }
+ 
+     /// Only tap-to-seek needs the player. Observing it would re-run this body
+     /// (and diff every row) on unrelated updates such as volume or buffering.
+@@ -110,15 +124,54 @@ struct AppleMusicLyricsColumn: View {
+ 
+     private func primaryFontSize(width: CGFloat) -> CGFloat {
+         // Whole points: a live resize must not retypeset every row each frame.
+-        min(48, max(36, 36 + (width - 600) * 0.035)).rounded()
++        // On phones aim for 27–30 pt so long lines wrap comfortably instead of
++        // crowding the screen at 36 pt; wide screens keep the original formula.
++        if width < 600 {
++            return min(30, max(27, (width * 0.074).rounded()))
++        }
++        return min(48, max(36, 36 + (width - 600) * 0.035)).rounded()
++    }
++
++    /// Stretches with nothing sung that are long enough to be shown as dots.
++    ///
++    /// The one before the first line counts from the start of the song. Only
++    /// authored word timings say when a line stops being sung, so a line
++    /// without them rules its gap out. A gap starts where the last line that
++    /// could still be sounding ends, and has to clear the 7 s AMLL uses for
++    /// its own interlude dots.
++    private static func interludes(in lyrics: ParsedLyrics) -> [Int: LyricInterlude] {
++        guard let timeline = lyrics.timeline, timeline.count == lyrics.lines.count, !timeline.isEmpty else { return [:] }
++        var result: [Int: LyricInterlude] = [:]
++        if timeline[0].time >= minimumInterlude {
++            result[0] = LyricInterlude(start: 0, end: timeline[0].time)
++        }
++        var latestEnd: TimeInterval = 0
++        for index in timeline.indices.dropLast() {
++            let line = timeline[index]
++            guard line.timingKind == .precise else { continue }
++            let end: TimeInterval?
++            if let duration = line.duration, duration.isFinite, duration > 0 {
++                end = line.time + duration
++            } else {
++                end = line.syllables.last?.endTime
++            }
++            guard let end, end.isFinite else { continue }
++            latestEnd = max(latestEnd, end)
++            let next = timeline[index + 1].time
++            guard next - latestEnd >= minimumInterlude else { continue }
++            result[index + 1] = LyricInterlude(start: latestEnd, end: next)
++        }
++        return result
+     }
+ 
++    private static let minimumInterlude: TimeInterval = 7
++
+     var body: some View {
+         GeometryReader { viewport in
+             let fontSize = primaryFontSize(width: viewport.size.width)
+             ScrollViewReader { proxy in
+                 ScrollView(showsIndicators: false) {
+-                    LazyVStack(alignment: .leading, spacing: 25 * fontSize / 36) {
++                    LazyVStack(alignment: .leading, spacing: 30 * fontSize / 36) {
+                         Color.clear.frame(height: viewport.size.height * anchor.y + overscan)
+                         ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { index, line in
+                             AppleMusicLyricRow(
+@@ -128,7 +181,8 @@ struct AppleMusicLyricsColumn: View {
+                                 isBrowsing: isUserScrolling,
+                                 isSeekTarget: seekFeedback?.index == index,
+                                 fontSize: fontSize,
+-                                viewportHeight: viewport.size.height
++                                viewportHeight: viewport.size.height,
++                                interlude: interludes[index]
+                             ) {
+                                 seekFeedback = LyricSeekFeedback(
+                                     index: index, revision: cursor.seekRevision &+ 1
+@@ -810,18 +864,25 @@ private struct AppleMusicLyricRow: View, Equatable {
+     let isSeekTarget: Bool
+     let fontSize: CGFloat
+     let viewportHeight: CGFloat
++    /// The gap before this line, when it is long enough to be an interlude.
++    let interlude: LyricInterlude?
+     let seek: () -> Void
+ 
+     @EnvironmentObject private var settings: SettingsManager
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+     @Environment(\.colorSchemeContrast) private var contrast
+     @ObservedObject private var blurGate = LyricBlurGate.shared
++    #if os(iOS)
++    /// True while the interlude dots stand in for this line's text.
++    @State private var showsInterludeDots = false
++    #endif
+ 
+     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+         lhs.line == rhs.line && lhs.isActive == rhs.isActive
+             && lhs.visualDistance == rhs.visualDistance && lhs.isBrowsing == rhs.isBrowsing
+             && lhs.isSeekTarget == rhs.isSeekTarget && lhs.fontSize == rhs.fontSize
+             && lhs.viewportHeight == rhs.viewportHeight
++            && lhs.interlude == rhs.interlude
+     }
+ 
+     // Both blur and opacity have reached their limits by six rows away.
+@@ -830,7 +891,14 @@ private struct AppleMusicLyricRow: View, Equatable {
+     private var opacity: Double {
+         if isActive || isSeekTarget { return 1 }
+         if isBrowsing || contrast == .increased { return 0.72 }
++        #if os(iOS)
++        // One dim level for everything but the current line, with a shallow
++        // falloff ahead of it: the old 0.58 start left the next line competing
++        // with the one being sung.
++        return distance < 0 ? 0.36 : max(0.36, 0.46 - Double(abs(distance)) * 0.02)
++        #else
+         return distance < 0 ? 0.30 : max(0.30, 0.58 - Double(abs(distance)) * 0.055)
++        #endif
+     }
+ 
+     private var blur: CGFloat {
+@@ -843,26 +911,37 @@ private struct AppleMusicLyricRow: View, Equatable {
+         isActive && !(settings.verbatimLyrics && line.words?.isEmpty == false)
+     }
+ 
+-    private var annotationFont: Font {
+-        let showsRomanization = settings.lyricsAnnotation == .romaji && line.romaji != nil
++    private var romanizationFont: Font {
+         #if os(iOS)
+-        let size = UIFont.preferredFont(forTextStyle: showsRomanization ? .callout : .title3).pointSize
++        let size = UIFont.preferredFont(forTextStyle: .callout).pointSize
+         #else
+-        // Match iOS Callout and Title 3 at the default text size.
+-        let size: CGFloat = showsRomanization ? 16 : 20
++        let size: CGFloat = 16
+         #endif
+-        return .system(size: size, weight: .bold)
++        return .system(size: size, weight: .medium)
++    }
++
++    /// Translation sits below the bold primary line at a lighter weight and
++    /// ~55% of the primary size (≈16 pt beside a 29 pt lyric), with breathing
++    /// line spacing of its own when a translation wraps.
++    private var translationFont: Font {
++        let size = max(17, (fontSize * 0.53).rounded())
++        return .system(size: size, weight: .medium)
++    }
++
++    private var backgroundTranslationFont: Font {
++        .system(size: max(14, min(18, (fontSize * 0.5).rounded())), weight: .medium)
+     }
+ 
+     private var annotationColor: Color {
+-        .white.opacity(isActive ? 0.76 : 0.25)
++        .white.opacity(isActive ? 0.62 : 0.30)
+     }
+ 
+     @ViewBuilder
+     private var romanization: some View {
+         if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
+             Text(romaji)
+-                .font(annotationFont)
++                .font(romanizationFont)
++                .lineSpacing(3)
+                 .foregroundStyle(annotationColor)
+                 .padding(.bottom, 5)
+         }
+@@ -882,7 +961,8 @@ private struct AppleMusicLyricRow: View, Equatable {
+                 .opacity(0.78)
+                 if settings.showLyricsTranslation, let translation = background.translation {
+                     Text(translation)
+-                        .font(annotationFont)
++                        .font(backgroundTranslationFont)
++                        .lineSpacing(3)
+                         .padding(.top, 4)
+                         .foregroundStyle(annotationColor)
+                 }
+@@ -891,6 +971,41 @@ private struct AppleMusicLyricRow: View, Equatable {
+         }
+     }
+ 
++    /// The text's opacity: the row's own level, or nothing while the interlude
++    /// dots take the line's place.
++    private var textOpacity: Double {
++        #if os(iOS)
++        showsInterludeDots ? 0 : opacity
++        #else
++        opacity
++        #endif
++    }
++
++    #if os(iOS)
++    /// The three breathing dots, drawn where this line's text is. The text
++    /// itself is hidden while they last, so they sit outside the label's
++    /// opacity and blur.
++    @ViewBuilder
++    private func interludeDots(_ interlude: LyricInterlude) -> some View {
++        VStack(alignment: .leading, spacing: 0) {
++            // The same height the label gives a romaji line, so the dots start
++            // where the lyric itself would.
++            if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
++                Text(romaji)
++                    .font(romanizationFont)
++                    .padding(.bottom, 5)
++                    .hidden()
++            }
++            LyricInterludeDots(interlude: interlude, size: fontSize, animated: !reduceMotion) { visible in
++                showsInterludeDots = visible
++            }
++            .frame(width: fontSize * 1.75, height: fontSize * 1.2, alignment: .leading)
++        }
++        .allowsHitTesting(false)
++        .accessibilityHidden(true)
++    }
++    #endif
++
+     var body: some View {
+         Button(action: seek) {
+             VStack(alignment: .leading, spacing: 0) {
+@@ -903,9 +1018,10 @@ private struct AppleMusicLyricRow: View, Equatable {
+                 )
+                 if settings.showLyricsTranslation, let translation = line.translation {
+                     Text(translation)
+-                        .font(annotationFont)
+-                        .padding(.top, 7)
+-                        .padding(.bottom, 4)
++                        .font(translationFont)
++                        .lineSpacing(fontSize * 0.16)
++                        .padding(.top, 6)
++                        .padding(.bottom, 2)
+                         .foregroundStyle(annotationColor)
+                 }
+                 backgroundVocal
+@@ -914,7 +1030,7 @@ private struct AppleMusicLyricRow: View, Equatable {
+             .multilineTextAlignment(.leading)
+             .fixedSize(horizontal: false, vertical: true)
+             .frame(maxWidth: .infinity, alignment: .leading)
+-            .opacity(opacity)
++            .opacity(textOpacity)
+             .scaleEffect(isActive || isBrowsing || isSeekTarget ? 1 : 0.98, anchor: .leading)
+             // A transparent shadow still costs an offscreen pass per visible row.
+             // Karaoke glyphs carry their own glow; blurring the whole row again
+@@ -922,12 +1038,22 @@ private struct AppleMusicLyricRow: View, Equatable {
+             .shadow(color: .white.opacity(glows ? 0.14 : 0), radius: glows ? 12 : 0)
+             .animation(reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 100, damping: 18),
+                        value: opacity)
++            #if os(iOS)
++            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: showsInterludeDots)
++            #endif
+             .blur(radius: blur)
+             // Drop blur instantly when a transition starts; ease it back afterwards.
+             .animation(reduceMotion || blurGate.suppressed ? nil : .timingCurve(0.33, 0, 0.2, 0.1, duration: 0.12), value: blur)
+             .contentShape(Rectangle())
+         }
+         .buttonStyle(LyricPressButtonStyle(isSeekTarget: isSeekTarget))
++        #if os(iOS)
++        .overlay(alignment: .topLeading) {
++            if let interlude {
++                interludeDots(interlude)
++            }
++        }
++        #endif
+         .accessibilityAddTraits(isActive ? [.isSelected] : [])
+         .accessibilityHint("跳转到这句歌词")
+         .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: isBrowsing)
+diff --git a/Sources/Coda/Features/Player/KaraokeGlyphRenderer.swift b/Sources/Coda/Features/Player/KaraokeGlyphRenderer.swift
+index c53678e..a0d1c65 100644
+--- a/Sources/Coda/Features/Player/KaraokeGlyphRenderer.swift
++++ b/Sources/Coda/Features/Player/KaraokeGlyphRenderer.swift
+@@ -100,6 +100,13 @@ struct KaraokeGlyphRenderer {
+         ranges = []
+         var location = 0
+         for segment in segments {
++            // Standalone newlines occupy utf16 space in `string` (so `ranges`
++            // and `CTLineGetStringRange` share one coordinate system) but are
++            // not drawn as glyph tiles themselves.
++            if segment.ruby == nil, segment.text == "\n" {
++                location += (segment.text as NSString).length
++                continue
++            }
+             // Keep a ruby annotation and its base together to avoid tearing readings.
+             let pieces = segment.ruby == nil ? segment.text.map(String.init) : [segment.text]
+             for piece in pieces {
+@@ -224,26 +231,46 @@ struct KaraokeGlyphRenderer {
+         let lines = CTFrameGetLines(frame) as! [CTLine]
+         var origins = [CGPoint](repeating: .zero, count: lines.count)
+         CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), &origins)
+-        var characterRanges: [NSRange] = []
+-        var offset = 0
++        // For every utf16 slot of `string`, record which non-newline character
++        // index it belongs to (`timing` is indexed by newline-free characters).
++        // Newline slots map to nil so they never light a neighbouring glyph.
++        var timingIndexAtUTF16: [Int?] = []
++        var nonNewlineIndex = 0
+         for character in string.string {
+             let length = String(character).utf16.count
+-            characterRanges.append(NSRange(location: offset, length: length))
+-            offset += length
++            if character == "\n" || character == "\r" {
++                timingIndexAtUTF16.append(contentsOf: [Int?](repeating: nil, count: length))
++            } else {
++                timingIndexAtUTF16.append(contentsOf: [Int?](repeating: nonNewlineIndex, count: length))
++                nonNewlineIndex += 1
++            }
+         }
++        let nsString = string.string as NSString
+         var result: [Tile] = []
+         var top = height
+         for (index, line) in lines.enumerated() {
+             let origin = origins[index]
+             var descent: CGFloat = 0
+             CTLineGetTypographicBounds(line, nil, &descent, nil)
+-            let bottom = index == lines.count - 1 ? 0 : max(0, origin.y - descent - 1)
++            // Split adjacent tiles halfway across the line gap so leading never
++            // makes tiles overlap and descenders never get clipped.
++            let bottom: CGFloat
++            if index == lines.count - 1 {
++                bottom = 0
++            } else {
++                var nextAscent: CGFloat = 0
++                CTLineGetTypographicBounds(lines[index + 1], &nextAscent, nil, nil)
++                let midGap = ((origin.y - descent) + (origins[index + 1].y + nextAscent)) / 2
++                bottom = max(0, min(height, midGap))
++            }
+             let lineRange = CTLineGetStringRange(line)
+             let nsLine = NSRange(location: lineRange.location, length: lineRange.length)
+             for range in ranges {
+                 let intersection = NSIntersectionRange(range, nsLine)
+                 guard intersection.length > 0,
+-                      !(string.string as NSString).substring(with: intersection).allSatisfy(\.isWhitespace) else { continue }
++                      intersection.location >= 0,
++                      NSMaxRange(intersection) <= timingIndexAtUTF16.count,
++                      !(nsString.substring(with: intersection)).allSatisfy(\.isWhitespace) else { continue }
+                 let first = CTLineGetOffsetForStringIndex(line, intersection.location, nil) + origin.x
+                 let last = CTLineGetOffsetForStringIndex(line, NSMaxRange(intersection), nil) + origin.x
+                 let left = max(0, floor(min(first, last) * scale))
+@@ -251,8 +278,12 @@ struct KaraokeGlyphRenderer {
+                 let crop = CGRect(x: left, y: floor((height - top) * scale),
+                                   width: right - left, height: ceil((top - bottom) * scale))
+                 guard crop.width > 0, crop.height > 0, let piece = image.cropping(to: crop) else { continue }
+-                let indices = characterRanges.indices.filter {
+-                    NSIntersectionRange(characterRanges[$0], intersection).length > 0
++                var seen = Set<Int>()
++                var indices: [Int] = []
++                for pos in intersection.location..<NSMaxRange(intersection) {
++                    if let tIdx = timingIndexAtUTF16[pos], seen.insert(tIdx).inserted {
++                        indices.append(tIdx)
++                    }
+                 }
+                 let times = indices.compactMap { $0 < timing.count ? timing[$0] : nil }
+                 result.append(Tile(image: piece,
+diff --git a/Sources/Coda/Features/Player/KaraokeLyricLine.swift b/Sources/Coda/Features/Player/KaraokeLyricLine.swift
+index c8ab732..33ea771 100644
+--- a/Sources/Coda/Features/Player/KaraokeLyricLine.swift
++++ b/Sources/Coda/Features/Player/KaraokeLyricLine.swift
+@@ -18,46 +18,54 @@ struct KaraokeLyricLine: PlatformViewRepresentable {
+     /// The wipe only advances while this reads true; otherwise the line stays
+     /// frozen exactly where it was.
+     let playing: Bool
++    var balancedWidth: CGFloat? = nil
++    var lineSpacingRatio: CGFloat = 0
+ 
+     #if os(macOS)
+     func makeNSView(context: Context) -> KaraokeLineView {
+         let view = KaraokeLineView()
+         view.update(line: line, words: words, size: size, weight: weight,
+                     color: color, alignment: alignment, rounded: rounded,
+-                    revision: revision, playing: playing)
++                    revision: revision, playing: playing,
++                    balancedWidth: balancedWidth, lineSpacingRatio: lineSpacingRatio)
+         return view
+     }
+ 
+     func updateNSView(_ view: KaraokeLineView, context: Context) {
+         view.update(line: line, words: words, size: size, weight: weight,
+                     color: color, alignment: alignment, rounded: rounded,
+-                    revision: revision, playing: playing)
++                    revision: revision, playing: playing,
++                    balancedWidth: balancedWidth, lineSpacingRatio: lineSpacingRatio)
+     }
+ 
+     func sizeThatFits(_ proposal: ProposedViewSize, nsView: KaraokeLineView, context: Context) -> CGSize? {
+         KaraokeLineView.fittedSize(line: line, size: size, weight: weight,
+                                    alignment: alignment, rounded: rounded,
+-                                   width: proposal.width)
++                                   width: proposal.width,
++                                   balancedWidth: balancedWidth, lineSpacingRatio: lineSpacingRatio)
+     }
+     #else
+     func makeUIView(context: Context) -> KaraokeLineView {
+         let view = KaraokeLineView()
+         view.update(line: line, words: words, size: size, weight: weight,
+                     color: color, alignment: alignment, rounded: rounded,
+-                    revision: revision, playing: playing)
++                    revision: revision, playing: playing,
++                    balancedWidth: balancedWidth, lineSpacingRatio: lineSpacingRatio)
+         return view
+     }
+ 
+     func updateUIView(_ view: KaraokeLineView, context: Context) {
+         view.update(line: line, words: words, size: size, weight: weight,
+                     color: color, alignment: alignment, rounded: rounded,
+-                    revision: revision, playing: playing)
++                    revision: revision, playing: playing,
++                    balancedWidth: balancedWidth, lineSpacingRatio: lineSpacingRatio)
+     }
+ 
+     func sizeThatFits(_ proposal: ProposedViewSize, uiView: KaraokeLineView, context: Context) -> CGSize? {
+         KaraokeLineView.fittedSize(line: line, size: size, weight: weight,
+                                    alignment: alignment, rounded: rounded,
+-                                   width: proposal.width)
++                                   width: proposal.width,
++                                   balancedWidth: balancedWidth, lineSpacingRatio: lineSpacingRatio)
+     }
+     #endif
+ }
+@@ -80,16 +88,20 @@ private struct KaraokeLineContent {
+         let alignment: NSTextAlignment
+         let rounded: Bool
+         let furigana: Bool
++        let balancedWidth: CGFloat?
++        let lineSpacingRatio: CGFloat
+     }
+ 
+     /// Returns false when nothing about the typesetting changed.
+     @discardableResult
+     mutating func update(line: LyricLine, words: [LyricWord], size: CGFloat,
+                          weight: Font.Weight, color: PlatformColor,
+-                         alignment: NSTextAlignment, rounded: Bool) -> Bool {
++                         alignment: NSTextAlignment, rounded: Bool,
++                         balancedWidth: CGFloat? = nil, lineSpacingRatio: CGFloat = 0) -> Bool {
+         let next = Inputs(line: line, words: words, size: size, weight: weight, color: color,
+                           alignment: alignment, rounded: rounded,
+-                          furigana: SettingsManager.shared.lyricsAnnotation == .furigana)
++                          furigana: SettingsManager.shared.lyricsAnnotation == .furigana,
++                          balancedWidth: balancedWidth, lineSpacingRatio: lineSpacingRatio)
+         guard next != inputs else { return false }
+         inputs = next
+         let style = RubyAttributedString.Style(
+@@ -99,9 +111,12 @@ private struct KaraokeLineContent {
+             rubyColor: color.withAlphaComponent(color.cgColor.alpha * 0.72),
+             rubyScale: 0.5,
+             alignment: alignment,
+-            rounded: rounded
++            rounded: rounded,
++            lineSpacingRatio: lineSpacingRatio
+         )
+-        renderer.update(line: line, words: words, segments: Self.segments(for: line), style: style)
++        renderer.update(line: line, words: words,
++                        segments: Self.segments(for: line, size: size, weight: weight, rounded: rounded, balancedWidth: balancedWidth),
++                        style: style)
+         return true
+     }
+ 
+@@ -118,15 +133,18 @@ private struct KaraokeLineContent {
+     /// SwiftUI asks for the size several times per layout pass, and the lazy
+     /// stack measures again whenever a row re-enters the viewport.
+     static func fittedSize(line: LyricLine, size: CGFloat, weight: Font.Weight,
+-                           alignment: NSTextAlignment, rounded: Bool, width: CGFloat?) -> CGSize {
++                           alignment: NSTextAlignment, rounded: Bool, width: CGFloat?,
++                           balancedWidth: CGFloat? = nil, lineSpacingRatio: CGFloat = 0) -> CGSize {
+         let proposed = width.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+-        let segments = segments(for: line)
++        let effectiveWidth = balancedWidth ?? proposed
++        let segments = segments(for: line, size: size, weight: weight, rounded: rounded, balancedWidth: effectiveWidth)
+         let key = SizeKey(segments: segments, size: size, weight: weight, alignment: alignment,
+-                          rounded: rounded, width: proposed)
++                          rounded: rounded, width: effectiveWidth, lineSpacingRatio: lineSpacingRatio)
+         if let cached = sizeCache[key] { return cached }
+         let style = RubyAttributedString.Style(
+             size: size, weight: weight.platform, color: .white, rubyColor: .white,
+-            rubyScale: 0.5, alignment: alignment, rounded: rounded
++            rubyScale: 0.5, alignment: alignment, rounded: rounded,
++            lineSpacingRatio: lineSpacingRatio
+         )
+         let attributed = RubyAttributedString.make(segments, style: style)
+         let result: CGSize
+@@ -149,17 +167,24 @@ private struct KaraokeLineContent {
+         let alignment: NSTextAlignment
+         let rounded: Bool
+         let width: CGFloat?
++        let lineSpacingRatio: CGFloat
+     }
+ 
+     private static var sizeCache: [SizeKey: CGSize] = [:]
+ 
+     /// The line's runs — the furigana segments when the reader has chosen
+     /// them, else the plain text; the wipe rides either.
+-    private static func segments(for line: LyricLine) -> [RubySegment] {
++    private static func segments(for line: LyricLine, size: CGFloat, weight: Font.Weight,
++                                 rounded: Bool, balancedWidth: CGFloat?) -> [RubySegment] {
++        let base: [RubySegment]
+         if SettingsManager.shared.lyricsAnnotation == .furigana, let furigana = line.furigana {
+-            return furigana
++            base = furigana
++        } else {
++            base = [RubySegment(line.text)]
+         }
+-        return [RubySegment(line.text)]
++        guard let balancedWidth, balancedWidth > 0 else { return base }
++        return LyricBalancedLayout.segments(base: base, size: size, weight: weight.platform,
++                                            rounded: rounded, maxWidth: balancedWidth)
+     }
+ }
+ 
+@@ -233,10 +258,12 @@ final class KaraokeLineView: NSView {
+ 
+     func update(line: LyricLine, words: [LyricWord], size: CGFloat,
+                 weight: Font.Weight, color: Color, alignment: NSTextAlignment,
+-                rounded: Bool, revision: UInt, playing: Bool) {
++                rounded: Bool, revision: UInt, playing: Bool,
++                balancedWidth: CGFloat? = nil, lineSpacingRatio: CGFloat = 0) {
+         let typesettingChanged = content.update(
+             line: line, words: words, size: size, weight: weight,
+-            color: PlatformColor(color), alignment: alignment, rounded: rounded)
++            color: PlatformColor(color), alignment: alignment, rounded: rounded,
++            balancedWidth: balancedWidth, lineSpacingRatio: lineSpacingRatio)
+         let playingChanged = playing != self.playing
+         let revisionChanged = revision != self.revision
+         self.revision = revision
+@@ -254,10 +281,13 @@ final class KaraokeLineView: NSView {
+ 
+     static func fittedSize(line: LyricLine, size: CGFloat, weight: Font.Weight,
+                            alignment: NSTextAlignment, rounded: Bool,
+-                           width: CGFloat?) -> CGSize? {
++                           width: CGFloat?,
++                           balancedWidth: CGFloat? = nil, lineSpacingRatio: CGFloat = 0) -> CGSize? {
++        let netWidth = balancedWidth ?? width.map { max(1, $0 - 16) }
+         let fitted = KaraokeLineContent.fittedSize(line: line, size: size, weight: weight,
+                                                    alignment: alignment, rounded: rounded,
+-                                                   width: width.map { max(1, $0 - 16) })
++                                                   width: width.map { max(1, $0 - 16) },
++                                                   balancedWidth: netWidth, lineSpacingRatio: lineSpacingRatio)
+         return CGSize(width: fitted.width + 16, height: fitted.height + 16)
+     }
+ 
+@@ -368,10 +398,12 @@ final class KaraokeLineView: UIView {
+ 
+     func update(line: LyricLine, words: [LyricWord], size: CGFloat,
+                 weight: Font.Weight, color: Color, alignment: NSTextAlignment,
+-                rounded: Bool, revision: UInt, playing: Bool) {
++                rounded: Bool, revision: UInt, playing: Bool,
++                balancedWidth: CGFloat? = nil, lineSpacingRatio: CGFloat = 0) {
+         let typesettingChanged = content.update(
+             line: line, words: words, size: size, weight: weight,
+-            color: PlatformColor(color), alignment: alignment, rounded: rounded)
++            color: PlatformColor(color), alignment: alignment, rounded: rounded,
++            balancedWidth: balancedWidth, lineSpacingRatio: lineSpacingRatio)
+         let playingChanged = playing != self.playing
+         let revisionChanged = revision != self.revision
+         self.revision = revision
+@@ -389,10 +421,13 @@ final class KaraokeLineView: UIView {
+ 
+     static func fittedSize(line: LyricLine, size: CGFloat, weight: Font.Weight,
+                            alignment: NSTextAlignment, rounded: Bool,
+-                           width: CGFloat?) -> CGSize? {
++                           width: CGFloat?,
++                           balancedWidth: CGFloat? = nil, lineSpacingRatio: CGFloat = 0) -> CGSize? {
++        let netWidth = balancedWidth ?? width.map { max(1, $0 - 16) }
+         let fitted = KaraokeLineContent.fittedSize(line: line, size: size, weight: weight,
+                                                    alignment: alignment, rounded: rounded,
+-                                                   width: width.map { max(1, $0 - 16) })
++                                                   width: width.map { max(1, $0 - 16) },
++                                                   balancedWidth: netWidth, lineSpacingRatio: lineSpacingRatio)
+         return CGSize(width: fitted.width + 16, height: fitted.height + 16)
+     }
+ 
+diff --git a/Sources/Coda/Features/Player/LyricInterludeDots.swift b/Sources/Coda/Features/Player/LyricInterludeDots.swift
+new file mode 100644
+index 0000000..2ae5d2f
+--- /dev/null
++++ b/Sources/Coda/Features/Player/LyricInterludeDots.swift
+@@ -0,0 +1,334 @@
++// SPDX-License-Identifier: GPL-3.0-only
++//
++// The interlude dots adapt `packages/core/src/lyric-player/base/interlude-dots.ts`
++// from amll-dev/applemusic-like-lyrics (AGPL-3.0): the timing constants, the
++// breathing curve and the easing curves are the same. See ThirdPartyNotices/AMLL.md.
++// iOS port of the Mac view: same performance math, UIView + CADisplayLink.
++
++#if os(iOS)
++import QuartzCore
++import SwiftUI
++import UIKit
++
++/// How the dots move through an interlude. Every pose is a function of the
++/// playback time, so a pause freezes it and a seek lands on the right one,
++/// the way the karaoke wipe behaves.
++enum LyricInterludePerformance {
++    /// Silence before the dots appear, while the previous line settles.
++    static let enterHold: TimeInterval = 0.5
++    static let enterFade: TimeInterval = 0.18
++    static let dotEnterFade: TimeInterval = 0.75
++    static let dotEnterStagger: TimeInterval = 0.08
++    static let dotEnterTotal: TimeInterval = dotEnterStagger * 2 + dotEnterFade
++    /// One breath. A longer interlude fits whole breaths and stretches them.
++    static let breathPeriod: TimeInterval = 4
++    /// Shorter than this an interlude cannot breathe: the dots only light up.
++    static let holdThreshold: TimeInterval = 3
++    /// The third dot takes this long to finish lighting once the body is over.
++    static let trailing: TimeInterval = 0.75
++    static let exitSwell: TimeInterval = 0.75
++    static let exitShrink: TimeInterval = 0.25
++    static let exitTotal: TimeInterval = exitSwell + exitShrink
++    static let exitFade: TimeInterval = 0.25
++    static let minScale: CGFloat = 0.4
++    static let maxScale: CGFloat = 1.25
++    static let dimDot: CGFloat = 0.2
++    static let litDot: CGFloat = 0.9
++
++    struct Snapshot: Equatable {
++        var scale: CGFloat = 1
++        var opacity: CGFloat = 0
++        var dots: [CGFloat] = [0, 0, 0]
++    }
++
++    /// The pose at `time`, or `nil` when the dots are not on stage. While they
++    /// are, the line they stand in for hides its text.
++    static func snapshot(for interlude: LyricInterlude, at time: TimeInterval,
++                         animated: Bool = true) -> Snapshot? {
++        animated ? movingSnapshot(for: interlude, at: time) : restingSnapshot(for: interlude, at: time)
++    }
++
++    /// The pose with the motion turned down: three lit dots that only fade at
++    /// the edges of the interlude.
++    static func restingSnapshot(for interlude: LyricInterlude, at time: TimeInterval) -> Snapshot? {
++        let length = interlude.end - interlude.start
++        let elapsed = time - interlude.start
++        guard elapsed >= 0, elapsed < length else { return nil }
++        var snapshot = Snapshot()
++        snapshot.opacity = CGFloat(min(clamp(elapsed / enterFade), clamp((length - elapsed) / exitFade)))
++        snapshot.dots = [litDot, litDot, litDot]
++        return snapshot
++    }
++
++    private static func movingSnapshot(for interlude: LyricInterlude, at time: TimeInterval) -> Snapshot? {
++        let length = interlude.end - interlude.start
++        let elapsed = time - interlude.start
++        guard elapsed >= 0, elapsed < length else { return nil }
++        let body = length - enterHold - exitTotal
++        // The epsilon keeps an interlude of exactly the minimum length in.
++        guard body >= dotEnterTotal - 1e-9 else { return nil }
++        var snapshot = Snapshot()
++        guard elapsed >= enterHold else { return snapshot }
++        let inner = elapsed - enterHold
++        let enter = enterFadeCurve.value(inner / enterFade)
++        // Too short to breathe: the dots only light up and hold.
++        let holds = body < holdThreshold
++
++        if elapsed >= enterHold + body {
++            let exitElapsed = elapsed - enterHold - body
++            let fade = clamp((exitElapsed - (exitTotal - exitFade)) / exitFade)
++            snapshot.opacity = enter * (1 - exitFadeCurve.value(fade))
++            if exitElapsed < exitSwell {
++                snapshot.scale = 1 + exitSwellCurve.value(exitElapsed / exitSwell) * (maxScale - 1)
++            } else {
++                let shrink = clamp((exitElapsed - exitSwell) / exitShrink)
++                snapshot.scale = maxScale - exitShrinkCurve.value(shrink) * (maxScale - minScale)
++            }
++            // The third dot finishes what the body left of it; a hold is
++            // already fully lit.
++            let third = holds ? 1 : thirdDotTarget(body: body)
++            let exitThird = third + (1 - third) * clamp(exitElapsed / trailing)
++            return snapshot.withDots([1, 1, exitThird], inner: inner)
++        }
++
++        snapshot.opacity = enter
++        if holds {
++            return snapshot.withDots([1, 1, 1], inner: inner)
++        }
++        let breaths = max(1, (body / breathPeriod).rounded(.down))
++        let period = body / breaths
++        let cycle = inner.truncatingRemainder(dividingBy: period) / period
++        let progress = breathingProgress(cycle)
++        // A breath runs 1.0 -> maxScale -> 1.0; the shrink to minScale belongs
++        // to the exit alone.
++        snapshot.scale = progress <= 0.5
++            ? 1 + (progress / 0.5) * (maxScale - 1)
++            : maxScale - ((progress - 0.5) / 0.5) * (maxScale - 1)
++        let segment = ((body + trailing) / 3 * 1000).rounded() / 1000
++        let thirdDuration = body - 2 * segment
++        return snapshot.withDots([
++            fraction(start: 0, duration: segment, at: inner, target: 1),
++            fraction(start: segment, duration: segment, at: inner, target: 1),
++            fraction(start: 2 * segment, duration: thirdDuration, at: inner, target: thirdDuration / segment),
++        ], inner: inner)
++    }
++
++    /// How far the third dot lights during the body: the interlude is split in
++    /// three, and the third dot takes whatever is left of its share.
++    private static func thirdDotTarget(body: TimeInterval) -> Double {
++        let segment = ((body + trailing) / 3 * 1000).rounded() / 1000
++        return (body - 2 * segment) / segment
++    }
++
++    private static func fraction(start: TimeInterval, duration: TimeInterval, at inner: TimeInterval,
++                                 target: Double) -> Double {
++        guard inner > start else { return 0 }
++        guard duration > 0 else { return target }
++        return lightingCurve.value(clamp((inner - start) / duration)) * target
++    }
++
++    private static func clamp(_ value: Double) -> Double { min(max(value, 0), 1) }
++
++    /// An asymmetric breath: slow to rise, quick to settle.
++    private static func breathingProgress(_ t: Double) -> Double {
++        guard t > 0 else { return 0 }
++        guard t < 1 else { return 1 }
++        let angle = 4 * Double.pi * t
++        let s = sin(angle)
++        let c = cos(angle)
++        return t - 0.084 * s + 0.008 * (1 - c) + 0.0046 * s * (c - s)
++    }
++
++    private static let enterFadeCurve = UnitBezier(0.59, 0.02, 0.07, 1)
++    private static let lightingCurve = UnitBezier(0.56, 0.01, 0.45, 1)
++    private static let exitSwellCurve = UnitBezier(0.14, 0.06, 0.25, 1)
++    private static let exitShrinkCurve = UnitBezier(0.29, 0.03, 1, 0.38)
++    private static let exitFadeCurve = UnitBezier(0.43, 0.08, 0.83, 0.31)
++}
++
++private extension LyricInterludePerformance.Snapshot {
++    /// Dot opacities from how far each one is lit; a dot fades in a beat after
++    /// the one before it. `fractions` already carry the lighting easing from
++    /// the time they were computed at, so they map to opacity as they are.
++    func withDots(_ fractions: [Double], inner: TimeInterval) -> Self {
++        var result = self
++        result.dots = fractions.enumerated().map { index, fraction in
++            let appear = min(max((inner - Double(index) * LyricInterludePerformance.dotEnterStagger)
++                                 / LyricInterludePerformance.dotEnterFade, 0), 1)
++            let lit = min(max(fraction, 0), 1)
++            let level = LyricInterludePerformance.dimDot
++                + (LyricInterludePerformance.litDot - LyricInterludePerformance.dimDot) * CGFloat(lit)
++            return level * CGFloat(appear * appear)
++        }
++        return result
++    }
++}
++
++/// A CSS-style `cubic-bezier` timing function, solved on its x axis.
++private struct UnitBezier {
++    private let x1: Double
++    private let y1: Double
++    private let x2: Double
++    private let y2: Double
++
++    init(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double) {
++        self.x1 = x1
++        self.y1 = y1
++        self.x2 = x2
++        self.y2 = y2
++    }
++
++    func value(_ t: Double) -> Double {
++        guard t > 0 else { return 0 }
++        guard t < 1 else { return 1 }
++        var low = 0.0
++        var high = 1.0
++        for _ in 0..<24 {
++            let middle = (low + high) / 2
++            if axis(x1, x2, middle) < t { low = middle } else { high = middle }
++        }
++        return axis(y1, y2, (low + high) / 2)
++    }
++
++    private func axis(_ a: Double, _ b: Double, _ s: Double) -> Double {
++        let rest = 1 - s
++        return 3 * rest * rest * s * a + 3 * rest * s * s * b + s * s * s
++    }
++}
++
++/// The dots, drawn where the next line's text is while nothing is sung.
++struct LyricInterludeDots: UIViewRepresentable {
++    let interlude: LyricInterlude
++    /// The lyric font size the dots are measured against.
++    let size: CGFloat
++    /// False when the reader asked for less motion: the dots rest, fully lit.
++    let animated: Bool
++    /// Called on the main thread when the dots take or leave the stage.
++    let onVisibilityChange: (Bool) -> Void
++
++    func makeUIView(context: Context) -> LyricInterludeDotsView {
++        LyricInterludeDotsView(interlude: interlude, size: size, animated: animated,
++                               onVisibilityChange: onVisibilityChange)
++    }
++
++    func updateUIView(_ view: LyricInterludeDotsView, context: Context) {
++        view.update(interlude: interlude, size: size, animated: animated, onVisibilityChange: onVisibilityChange)
++    }
++
++    static func dismantleUIView(_ view: LyricInterludeDotsView, coordinator: ()) {
++        view.teardown()
++    }
++}
++
++final class LyricInterludeDotsView: UIView {
++    private var interlude: LyricInterlude
++    private var dotSize: CGFloat
++    private var animated: Bool
++    private var onVisibilityChange: (Bool) -> Void
++    private var isOnStage = false
++    private var snapshot: LyricInterludePerformance.Snapshot?
++    private var displayLink: CADisplayLink? {
++        didSet {
++            if let oldValue, oldValue !== displayLink { FrameMeter.forget(oldValue) }
++            RenderActivity.change("间奏点", from: oldValue != nil, to: displayLink != nil)
++        }
++    }
++    private let linkTarget = IOSLyricInterludeLinkTarget()
++
++    init(interlude: LyricInterlude, size: CGFloat, animated: Bool,
++         onVisibilityChange: @escaping (Bool) -> Void) {
++        self.interlude = interlude
++        self.dotSize = size
++        self.animated = animated
++        self.onVisibilityChange = onVisibilityChange
++        super.init(frame: .zero)
++        linkTarget.view = self
++        isUserInteractionEnabled = false
++        backgroundColor = .clear
++        NotificationCenter.default.addObserver(self, selector: #selector(suspend),
++            name: UIApplication.didEnterBackgroundNotification, object: nil)
++        NotificationCenter.default.addObserver(self, selector: #selector(resume),
++            name: UIApplication.didBecomeActiveNotification, object: nil)
++    }
++
++    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
++
++    deinit {
++        NotificationCenter.default.removeObserver(self)
++        if displayLink != nil { RenderActivity.change("间奏点", from: true, to: false) }
++        displayLink?.invalidate()
++    }
++
++    func teardown() {
++        displayLink?.invalidate()
++        displayLink = nil
++    }
++
++    /// Only stores what to draw. The visibility callback must not fire from
++    /// here: this runs inside a SwiftUI update, where writing the row's state
++    /// would be undefined behaviour. The next frame reports the stage change.
++    func update(interlude: LyricInterlude, size: CGFloat, animated: Bool,
++                onVisibilityChange: @escaping (Bool) -> Void) {
++        self.interlude = interlude
++        self.dotSize = size
++        self.animated = animated
++        self.onVisibilityChange = onVisibilityChange
++    }
++
++    override func didMoveToWindow() {
++        super.didMoveToWindow()
++        if window == nil { teardown() } else { resume() }
++    }
++
++    @objc private func suspend() { teardown() }
++
++    @objc private func resume() {
++        guard displayLink == nil, window != nil else { return }
++        let link = CADisplayLink(target: linkTarget, selector: #selector(IOSLyricInterludeLinkTarget.step(_:)))
++        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
++        link.add(to: .main, forMode: .common)
++        displayLink = link
++    }
++
++    fileprivate func step(_ link: CADisplayLink) {
++        FrameMeter.record("间奏点", link: link)
++        let next = LyricInterludePerformance.snapshot(
++            for: interlude, at: PlayerService.shared.lyricsCursor.playbackTime, animated: animated
++        )
++        if (next != nil) != isOnStage {
++            isOnStage = next != nil
++            onVisibilityChange(isOnStage)
++        }
++        if next != snapshot {
++            snapshot = next
++            setNeedsDisplay()
++        }
++    }
++
++    override func draw(_ rect: CGRect) {
++        guard let snapshot, let context = UIGraphicsGetCurrentContext() else { return }
++        // AMLL sizes the dots in em: 0.3em across, 0.18em apart.
++        let diameter = dotSize * 0.3
++        let gap = dotSize * 0.18
++        let group = diameter * 3 + gap * 2
++        // The group swells about its centre; the frame leaves room for that.
++        context.saveGState()
++        context.translateBy(x: bounds.midX, y: bounds.midY)
++        context.scaleBy(x: snapshot.scale, y: snapshot.scale)
++        context.setAlpha(snapshot.opacity)
++        for index in snapshot.dots.indices {
++            let rect = CGRect(x: -group / 2 + CGFloat(index) * (diameter + gap), y: -diameter / 2,
++                              width: diameter, height: diameter)
++            context.setFillColor(CGColor(gray: 1, alpha: snapshot.dots[index]))
++            context.fillEllipse(in: rect)
++        }
++        context.restoreGState()
++    }
++}
++
++@MainActor
++private final class IOSLyricInterludeLinkTarget: NSObject {
++    weak var view: LyricInterludeDotsView?
++    @objc func step(_ link: CADisplayLink) { view?.step(link) }
++}
++#endif
+\ No newline at end of file
+diff --git a/Sources/Coda/Features/Player/LyricText.swift b/Sources/Coda/Features/Player/LyricText.swift
+index 128b09f..2227f21 100644
+--- a/Sources/Coda/Features/Player/LyricText.swift
++++ b/Sources/Coda/Features/Player/LyricText.swift
+@@ -19,20 +19,46 @@ struct LyricText: View {
+     var alphas: [Double]?
+     /// Typeset plain lines with Core Text, matching the karaoke overlay's wrapping.
+     var coreTextLayout = false
++    /// Net text width for balanced breaking; nil keeps natural wrapping.
++    var balancedWidth: CGFloat? = nil
++    /// Line-to-line spacing ratio inside a wrapped lyric line.
++    var lineSpacingRatio: CGFloat = 0
+ 
+     @EnvironmentObject private var settings: SettingsManager
+ 
++    private var furiganaActive: Bool {
++        settings.lyricsAnnotation == .furigana && line.furigana != nil
++    }
++
++    private func displaySegments() -> [RubySegment] {
++        let base: [RubySegment]
++        if furiganaActive, let furigana = line.furigana {
++            base = furigana
++        } else {
++            base = [RubySegment(line.text)]
++        }
++        guard let balancedWidth, balancedWidth > 0 else { return base }
++        return LyricBalancedLayout.segments(base: base, size: size, weight: weight.platform,
++                                            rounded: rounded, maxWidth: balancedWidth)
++    }
++
++    private var balancedPlainText: String {
++        displaySegments().map(\.text).joined()
++    }
++
+     var body: some View {
+-        if settings.lyricsAnnotation == .furigana, let furigana = line.furigana {
++        if furiganaActive {
++            let segments = displaySegments()
+             RubyText(
+-                segments: furigana,
++                segments: segments,
+                 size: size,
+                 weight: weight,
+                 color: color,
+                 rubyColor: color.opacity(0.72),
+                 alignment: alignment,
+                 rounded: rounded,
+-                alphas: alphas
++                alphas: alphas,
++                lineSpacingRatio: lineSpacingRatio
+             )
+             // The line is glyphs in a `Canvas`, which carries no text for
+             // VoiceOver to read. Stand in the plain lyric; the readings are a
+@@ -53,22 +79,24 @@ struct LyricText: View {
+             // wipe's own alpha when β = (α − 0.28) / 0.72. `Self.alphas` in
+             // NowPlayingView is where that floor is defined.
+             RubyText(
+-                segments: [RubySegment(line.text)],
++                segments: displaySegments(),
+                 size: size,
+                 weight: weight,
+                 color: color.opacity(0.28),
+                 alignment: alignment,
+-                rounded: rounded
++                rounded: rounded,
++                lineSpacingRatio: lineSpacingRatio
+             )
+             .overlay {
+                 RubyText(
+-                    segments: [RubySegment(line.text)],
++                    segments: displaySegments(),
+                     size: size,
+                     weight: weight,
+                     color: color,
+                     alignment: alignment,
+                     rounded: rounded,
+-                    alphas: alphas.map { max(0, ($0 - 0.28) / 0.72) }
++                    alphas: alphas.map { max(0, ($0 - 0.28) / 0.72) },
++                    lineSpacingRatio: lineSpacingRatio
+                 )
+             }
+             // Keep the per-frame wipe inside this row's own geometry: without
+@@ -80,18 +108,20 @@ struct LyricText: View {
+             .accessibilityRepresentation { Text(line.text.isEmpty ? "♪" : line.text) }
+         } else if coreTextLayout {
+             RubyText(
+-                segments: [RubySegment(line.text)],
++                segments: displaySegments(),
+                 size: size,
+                 weight: weight,
+                 color: color,
+                 alignment: alignment,
+-                rounded: rounded
++                rounded: rounded,
++                lineSpacingRatio: lineSpacingRatio
+             )
+             .accessibilityRepresentation { Text(line.text.isEmpty ? "♪" : line.text) }
+         } else {
+-            Text(line.text.isEmpty ? "♪" : line.text)
++            Text(line.text.isEmpty ? "♪" : (balancedWidth != nil ? balancedPlainText : line.text))
+                 .font(.system(size: size, weight: weight, design: rounded ? .rounded : .default))
+                 .foregroundStyle(color)
++                .lineSpacing(size * lineSpacingRatio)
+         }
+     }
+ }
