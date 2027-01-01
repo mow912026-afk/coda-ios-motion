@@ -233,7 +233,7 @@ index f5bdb7b..6dd7faf 100644
                  }
              }
          }
-@@ -91,6 +121,12 @@ struct AlbumDetailView: View {
+@@ -91,6 +123,12 @@ struct AlbumDetailView: View {
                  SongCollectionSplitPage {
                      albumHeader(album)
                  } content: {
@@ -246,7 +246,7 @@ index f5bdb7b..6dd7faf 100644
                      if !tracks.isEmpty {
                          if displayedTracks.isEmpty && !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                              EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
-@@ -145,6 +181,7 @@ struct AlbumDetailView: View {
+@@ -145,6 +183,7 @@ struct AlbumDetailView: View {
                                         flatBaseOverride: phoneLayout.isEnabled ? nil : phoneBaseStyle?.color,
                                         flatBaseMotionVisible: false,
                                         extendedPoster: phoneLayout.isEnabled)
@@ -254,7 +254,7 @@ index f5bdb7b..6dd7faf 100644
          .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
          #if os(iOS)
          .onPreferenceChange(AlbumImmersiveBaseColorKey.self) { newValue in
-@@ -153,6 +190,7 @@ struct AlbumDetailView: View {
+@@ -153,6 +192,7 @@ struct AlbumDetailView: View {
              phoneBaseStyle = newValue
          }
          .navigationBarTitleDisplayMode(.inline)
@@ -262,7 +262,7 @@ index f5bdb7b..6dd7faf 100644
          // Phone immersive albums put the 3:4 stage at physical y = 0 under the
          // floating glass navigation bar; once the page title scrolls away, the
          // bar background returns behind the inline title. iPad keeps legacy layout.
-@@ -261,13 +299,12 @@ struct AlbumDetailView: View {
+@@ -261,13 +301,12 @@ struct AlbumDetailView: View {
          let metadata = albumMetadataText(album)
          #if os(iOS)
          if phoneLayout.isEnabled {
@@ -279,7 +279,7 @@ index f5bdb7b..6dd7faf 100644
              .padding(.bottom, -Theme.Spacing.small)
              .sheet(isPresented: $showFullDescription) { descriptionSheet(album) }
          } else {
-@@ -334,8 +371,61 @@ struct AlbumDetailView: View {
+@@ -334,8 +373,61 @@ struct AlbumDetailView: View {
      }
      #endif
  
@@ -341,7 +341,7 @@ index f5bdb7b..6dd7faf 100644
          if let artist = album.artist {
              NavigationLink(value: Destination.artist(artist.id)) {
                  Label("查看歌手", systemImage: "person.fill")
-@@ -400,7 +490,7 @@ struct AlbumDetailView: View {
+@@ -400,7 +492,7 @@ struct AlbumDetailView: View {
          if phoneLayout.isEnabled {
              // Match the immersive layout so loading does not jump from a small
              // centered cover to a full-bleed one.
