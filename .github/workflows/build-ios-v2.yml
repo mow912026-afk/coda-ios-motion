@@ -91,6 +91,8 @@ jobs:
           test -f "$FIX11_PATCH"
           FIX12_PATCH="$GITHUB_WORKSPACE/patches/fix-round-12.patch"
           test -f "$FIX12_PATCH"
+          FIX12B_PATCH="$GITHUB_WORKSPACE/patches/fix-round-12b.patch"
+          test -f "$FIX12B_PATCH"
           INC_SHA="b8c421c442e43c47d325713c2898ee4fdea224162367241cf93ab6b49272ee6f"
           FIX_SHA="fee5cd4116353128bc4bca8400fef5e6819ab2bbc1cf609feadd807cd6b18229"
           FIX2_SHA="f956208220ea21ec8c0bf5a74b344b95679f12ae994f6a2755910b2160888eaa"
@@ -105,10 +107,11 @@ jobs:
           FIX10_SHA="455bd0ee21db4ff5384a26ddd5c9096fd99068b5976115c764fb9fa54036bf8d"
           FIX11_SHA="6ffb084af0271fc701793efa0991ad22dc272dc7e02142fc85415dcff65f2993"
           FIX12_SHA="d421dd35d0d3f9fca92d18d76fad1b45a9844b2d3cc2ae94165db7f9e5871eab"
+          FIX12B_SHA="0b366e2777e88b2e017c8c7efcd487698ed2045ec5ac081d2933455bd90417e7"
           if command -v sha256sum >/dev/null 2>&1; then
-            printf '%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" "$FIX6_SHA" "$FIX6_PATCH" "$FIX7_SHA" "$FIX7_PATCH" "$FIX7B_SHA" "$FIX7B_PATCH" "$FIX8_SHA" "$FIX8_PATCH" "$FIX9_SHA" "$FIX9_PATCH" "$FIX10_SHA" "$FIX10_PATCH" "$FIX11_SHA" "$FIX11_PATCH" "$FIX12_SHA" "$FIX12_PATCH" | sha256sum -c -
+            printf '%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" "$FIX6_SHA" "$FIX6_PATCH" "$FIX7_SHA" "$FIX7_PATCH" "$FIX7B_SHA" "$FIX7B_PATCH" "$FIX8_SHA" "$FIX8_PATCH" "$FIX9_SHA" "$FIX9_PATCH" "$FIX10_SHA" "$FIX10_PATCH" "$FIX11_SHA" "$FIX11_PATCH" "$FIX12_SHA" "$FIX12_PATCH" "$FIX12B_SHA" "$FIX12B_PATCH" | sha256sum -c -
           else
-            printf '%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" "$FIX6_SHA" "$FIX6_PATCH" "$FIX7_SHA" "$FIX7_PATCH" "$FIX7B_SHA" "$FIX7B_PATCH" "$FIX8_SHA" "$FIX8_PATCH" "$FIX9_SHA" "$FIX9_PATCH" "$FIX10_SHA" "$FIX10_PATCH" "$FIX11_SHA" "$FIX11_PATCH" "$FIX12_SHA" "$FIX12_PATCH" | shasum -a 256 -c -
+            printf '%s  %s\n' "$INC_SHA" "$INC_PATCH" "$FIX_SHA" "$FIX_PATCH" "$FIX2_SHA" "$FIX2_PATCH" "$FIX3_SHA" "$FIX3_PATCH" "$FIX4_SHA" "$FIX4_PATCH" "$FIX5_SHA" "$FIX5_PATCH" "$FIX6_SHA" "$FIX6_PATCH" "$FIX7_SHA" "$FIX7_PATCH" "$FIX7B_SHA" "$FIX7B_PATCH" "$FIX8_SHA" "$FIX8_PATCH" "$FIX9_SHA" "$FIX9_PATCH" "$FIX10_SHA" "$FIX10_PATCH" "$FIX11_SHA" "$FIX11_PATCH" "$FIX12_SHA" "$FIX12_PATCH" "$FIX12B_SHA" "$FIX12B_PATCH" | shasum -a 256 -c -
           fi
           git apply --check --whitespace=nowarn "$INC_PATCH"
           git apply --whitespace=nowarn "$INC_PATCH"
@@ -138,8 +141,10 @@ jobs:
           git apply --whitespace=nowarn "$FIX11_PATCH"
           git apply --check --whitespace=nowarn "$FIX12_PATCH"
           git apply --whitespace=nowarn "$FIX12_PATCH"
-          echo "Applied V2.1 incremental + fix-round-1..12 (+7b) cleanly (SHA256 verified)."
-          cat "$V2_PATCH" "$INC_PATCH" "$FIX_PATCH" "$FIX2_PATCH" "$FIX3_PATCH" "$FIX4_PATCH" "$FIX5_PATCH" "$FIX6_PATCH" "$FIX7_PATCH" "$FIX7B_PATCH" "$FIX8_PATCH" "$FIX9_PATCH" "$FIX10_PATCH" "$FIX11_PATCH" "$FIX12_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.7-v2.1-full.patch"
+          git apply --check --whitespace=nowarn "$FIX12B_PATCH"
+          git apply --whitespace=nowarn "$FIX12B_PATCH"
+          echo "Applied V2.1 incremental + fix-round-1..12 (+7b,12b) cleanly (SHA256 verified)."
+          cat "$V2_PATCH" "$INC_PATCH" "$FIX_PATCH" "$FIX2_PATCH" "$FIX3_PATCH" "$FIX4_PATCH" "$FIX5_PATCH" "$FIX6_PATCH" "$FIX7_PATCH" "$FIX7B_PATCH" "$FIX8_PATCH" "$FIX9_PATCH" "$FIX10_PATCH" "$FIX11_PATCH" "$FIX12_PATCH" "$FIX12B_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.7-v2.1-full.patch"
           echo "SOURCE_DIR=$RUNNER_TEMP/work/src" >> "$GITHUB_ENV"
 
       - name: Build unsigned iOS app (Release)
@@ -193,7 +198,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          RELEASE_NOTES="Build 14 包1（fix-round-12，版本 0.1.8）：手机端专辑页与歌单页换 AM iOS26 版式——① 全出血头图（封面铺满内容宽、底部渐变压黑、标题/歌手/元数据压底居中、裁切略偏上更自然），歌单「我喜欢的音乐」改用首曲专辑封面去掉服务端大白心、标题旁小玻璃心徽章；② 操作排改玻璃随机播放+白底播放+玻璃收藏三键；③ 右上悬浮玻璃分享+…胶囊、左上玻璃返回圆钮；④ 曲目行改纯序号无缩略图、右侧…菜单；⑤ 详情页隐藏整条标签栏，底部悬浮迷你播放条左歌词右搜索玻璃圆钮；⑥ 背景复用 Build13 放大封面引擎（extendedPoster）。玻璃用 compatGlass（iOS26 真液态玻璃/老系统磨砂回退），不抬最低版本。iPad/Mac 版式不变；不动播放页 NowPlayingView/NowPlayingMotionCover/squareCoverMode、歌单 PlaylistDetailHero 本体与 .styleA、评论区与 MV。动态封面与呼吸背景留包2。上游基线 1e8deb6 (0.1.7)，Coda 许可 AGPL-3.0。"
+          RELEASE_NOTES="Build 14 包1（fix-round-12+12b，版本 0.1.8）：手机端专辑页与歌单页换 AM iOS26 版式——① 全出血头图（封面铺满内容宽、底部渐变压黑、标题/歌手/元数据压底居中、裁切略偏上更自然），歌单「我喜欢的音乐」改用首曲专辑封面去掉服务端大白心、标题旁小玻璃心徽章；② 操作排改玻璃随机播放+白底播放+玻璃收藏三键；③ 右上悬浮玻璃分享+…胶囊、左上玻璃返回圆钮；④ 曲目行改纯序号无缩略图、右侧…菜单；⑤ 详情页隐藏整条标签栏，底部悬浮迷你播放条左歌词右搜索玻璃圆钮；⑥ 背景复用 Build13 放大封面引擎（extendedPoster）。玻璃用 compatGlass（iOS26 真液态玻璃/老系统磨砂回退），不抬最低版本。12b 修正：玻璃圆钮改 frame+compatGlass(in: Circle())、collectionHeader 加 @ViewBuilder。iPad/Mac 版式不变；不动播放页 NowPlayingView/NowPlayingMotionCover/squareCoverMode、歌单 PlaylistDetailHero 本体与 .styleA、评论区与 MV。动态封面与呼吸背景留包2。上游基线 1e8deb6 (0.1.7)，Coda 许可 AGPL-3.0。"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
               --title "Coda iOS V2.1 歌词与律动增强版" \
