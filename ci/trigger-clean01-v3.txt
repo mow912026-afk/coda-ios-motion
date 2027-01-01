@@ -1,0 +1,5 @@
+trigger: clean-01（AM iOS26 详情页干净重基首包）
+branch: ios-v3-clean
+upstream: 1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c
+patch: clean-01-am-detail（sha256 512777ab9b95d9f4f2bca86d04ae843a83255a462b1dc00793d4f9cf4ee22b6c）
+expect: MARKETING_VERSION=0.1.8，CURRENT_PROJECT_VERSION=run_number，IPA=Coda-iOS-0.1.8-v3-clean.ipa
