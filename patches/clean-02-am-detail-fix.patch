@@ -1,0 +1,49 @@
+diff --git a/Sources/Coda/Features/Detail/AMDetailPage.swift b/Sources/Coda/Features/Detail/AMDetailPage.swift
+index 003a22d..80401fe 100644
+--- a/Sources/Coda/Features/Detail/AMDetailPage.swift
++++ b/Sources/Coda/Features/Detail/AMDetailPage.swift
+@@ -40,6 +40,13 @@ enum AMWindowInsets {
+     }
+ }
+ 
++/// 详情页外框的固定量（泛型视图里不能放静态存储属性，统一放这里）。
++private enum AMDetailMetrics {
++    static let scrollSpace = "am.detail.scroll"
++    /// 悬浮底栏的高度（52 的圆钮与迷你条 + 上下 6 的留白）。
++    static let bottomBarHeight: CGFloat = 64
++}
++
+ /// iPhone 专辑/歌单详情页（AM iOS 26 版式）：
+ /// 全出血头图（AM 动态封面或静态封面）+ 压底居中标题/歌手/元数据 + 悬浮玻璃返回与分享
+ /// + 玻璃 shuffle / 白播放 / 收藏三钮 + 纯序号列表 + 滚动磨砂粘性顶栏
+@@ -77,10 +84,6 @@ struct AMDetailPage<More: View, Rows: View>: View {
+     @State private var scrollOffset: CGFloat = 0
+     @State private var chromeToken = UUID()
+ 
+-    private static let scrollSpace = "am.detail.scroll"
+-    /// 悬浮底栏的高度（52 的圆钮与迷你条 + 上下 6 的留白）。
+-    private static let bottomBarHeight: CGFloat = 64
+-
+     init(artworkURL: String?,
+          motionTrack: Track?,
+          title: String,
+@@ -139,16 +142,16 @@ struct AMDetailPage<More: View, Rows: View>: View {
+                             .environment(\.denseTrackRows, true)
+                             .padding(.top, Theme.Spacing.small)
+                         // 末行让开悬浮底栏与底部安全区。
+-                        Color.clear.frame(height: Self.bottomBarHeight + bottomGap + 24)
++                        Color.clear.frame(height: AMDetailMetrics.bottomBarHeight + bottomGap + 24)
+                     }
+                     .background {
+                         GeometryReader { geo in
+                             Color.clear.preference(key: AMScrollOffsetKey.self,
+-                                                   value: geo.frame(in: .named(Self.scrollSpace)).minY)
++                                                   value: geo.frame(in: .named(AMDetailMetrics.scrollSpace)).minY)
+                         }
+                     }
+                 }
+-                .coordinateSpace(name: Self.scrollSpace)
++                .coordinateSpace(name: AMDetailMetrics.scrollSpace)
+                 .onPreferenceChange(AMScrollOffsetKey.self) { offset in scrollOffset = offset }
+                 topChrome(safeTop: insets.top, heroHeight: heroHeight)
+             }

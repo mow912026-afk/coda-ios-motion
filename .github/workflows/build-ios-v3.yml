@@ -62,7 +62,20 @@ jobs:
           git apply --check --whitespace=nowarn "$CLEAN01_PATCH"
           git apply --whitespace=nowarn "$CLEAN01_PATCH"
           echo "Applied clean-01-am-detail.patch cleanly (SHA256 verified)."
-          cat "$CLEAN01_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean-full.patch"
+
+          CLEAN02_PATCH="$GITHUB_WORKSPACE/patches/clean-02-am-detail-fix.patch"
+          test -s "$CLEAN02_PATCH"
+          CLEAN02_SHA="7ed2709d3d06ace435722c140768102aea37d0d3c69d0cab9680037c81832add"
+          if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$CLEAN02_SHA" "$CLEAN02_PATCH" | sha256sum -c -
+          else
+            printf '%s  %s\n' "$CLEAN02_SHA" "$CLEAN02_PATCH" | shasum -a 256 -c -
+          fi
+          git apply --check --whitespace=nowarn "$CLEAN02_PATCH"
+          git apply --whitespace=nowarn "$CLEAN02_PATCH"
+          echo "Applied clean-02-am-detail-fix.patch cleanly (SHA256 verified)."
+
+          cat "$CLEAN01_PATCH" "$CLEAN02_PATCH" > "$RUNNER_TEMP/Coda-iOS-0.1.8-v3-clean-full.patch"
           echo "SOURCE_DIR=$RUNNER_TEMP/work/src" >> "$GITHUB_ENV"
 
       - name: Build unsigned iOS app (Release)
