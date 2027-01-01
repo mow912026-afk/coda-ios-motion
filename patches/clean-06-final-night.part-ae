@@ -1,0 +1,47 @@
+diff --git a/Sources/Coda/Features/Detail/AMDetailPage.swift b/Sources/Coda/Features/Detail/AMDetailPage.swift
+index 24894ce..3ca4e7e 100644
+--- a/Sources/Coda/Features/Detail/AMDetailPage.swift
++++ b/Sources/Coda/Features/Detail/AMDetailPage.swift
+@@ -73,7 +73,9 @@ struct AMDetailPage<More: View, Rows: View>: View {
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+     @Environment(\.scenePhase) private var scenePhase
+     @EnvironmentObject private var settings: SettingsManager
+-    @StateObject private var motion = MotionCoverModel()
++    /// 专辑页头图自己持有一帧动态封面：不走播放页的 handoff 模型（那边要等
++    /// 首帧回调才 promote），这里解析到即显示，观感与旧版一致。
++    @State private var heroMotion: MotionCover?
+     @State private var scrollOffset: CGFloat = 0
+     @State private var zoomed = false
+ 
+@@ -171,7 +173,21 @@ struct AMDetailPage<More: View, Rows: View>: View {
+         .onAppear {
+             startZoom()
+         }
+-        .task(id: motionRequest) { await motion.load(motionEnabled ? motionTrack : nil) }
++        .task(id: motionRequest) {
++            guard motionEnabled, let track = motionTrack else { heroMotion = nil; return }
++            let cached = await MotionBackgroundResolverV2.cached(for: track)
++            guard !Task.isCancelled else { return }
++            // 同专辑下一首共用同一条视频时保持不闪断。
++            if cached == nil || cached != heroMotion?.url { heroMotion = nil }
++            if cached == nil {
++                // 快速切歌不应每首都搜一遍。
++                do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
++            }
++            guard let url = await MotionBackgroundResolverV2.video(for: track), !Task.isCancelled else { return }
++            let loaded = await MotionCover.load(url)
++            guard !Task.isCancelled else { return }
++            heroMotion = loaded
++        }
+     }
+ 
+     /// 头图与背景共用同一条慢缩放（同参数、同顶锚），缝两侧不会错位滑动。
+@@ -187,7 +203,7 @@ struct AMDetailPage<More: View, Rows: View>: View {
+     private func heroLayer(width: CGFloat, height: CGFloat, zoom: CGFloat) -> some View {
+         ZStack(alignment: .bottom) {
+             AMHeroMedia(artworkURL: artworkURL?.resizedImageURL(1024),
+-                        motion: motion.cover,
++                        motion: heroMotion,
+                         isActive: height + scrollOffset > 80 && scenePhase == .active)
+                 .frame(width: width, height: height)
+             // 很轻的可读性压暗，跟头图一起被底边遮罩渐隐，不单独留下暗带硬边。
