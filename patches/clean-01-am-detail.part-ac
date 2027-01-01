@@ -1,0 +1,414 @@
++        }
++        .frame(width: width, height: height)
++        .clipped()
++    }
++
++    private var titleBlock: some View {
++        VStack(spacing: 6) {
++            Text(title)
++                .font(.system(size: 24, weight: .bold))
++                .foregroundStyle(.white)
++                .multilineTextAlignment(.center)
++                .lineLimit(3)
++                .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
++            HStack(spacing: 6) {
++                if showsHeartBadge { heartBadge }
++                if let avatarURL, let url = URL(string: avatarURL) {
++                    CachedAsyncImage(url: url, animated: false) { Color.white.opacity(0.2) }
++                        .frame(width: 22, height: 22)
++                        .clipShape(Circle())
++                }
++                subtitleView
++            }
++            Text(metadataText)
++                .font(.system(size: 13))
++                .foregroundStyle(.white.opacity(0.78))
++                .multilineTextAlignment(.center)
++        }
++    }
++
++    @ViewBuilder
++    private var subtitleView: some View {
++        if let artistID, artistID != 0 {
++            Button { openDestination(.artist(artistID)) } label: {
++                Text(subtitle)
++                    .font(.system(size: 16, weight: .medium))
++                    .foregroundStyle(.white.opacity(0.92))
++            }
++            .buttonStyle(.plain)
++            .accessibilityIdentifier("amDetailArtist")
++        } else {
++            Text(subtitle)
++                .font(.system(size: 16, weight: .medium))
++                .foregroundStyle(.white.opacity(0.92))
++        }
++    }
++
++    private var heartBadge: some View {
++        Image(systemName: "heart.fill")
++            .font(.system(size: 11, weight: .bold))
++            .foregroundStyle(Color(red: 1.0, green: 0.36, blue: 0.48))
++            .frame(width: 22, height: 22)
++            .compatGlass(in: Circle())
++            .accessibilityLabel("我喜欢的音乐")
++    }
++
++    // MARK: - 操作排
++
++    private var actionsRow: some View {
++        HStack(spacing: 14) {
++            Button(action: onShuffle) {
++                Image(systemName: "shuffle")
++                    .font(.system(size: 19, weight: .semibold))
++                    .foregroundStyle(.white)
++                    .frame(width: 54, height: 54)
++                    .compatGlass(interactive: true, in: Circle())
++            }
++            .buttonStyle(.plain)
++            .disabled(!canPlay)
++            .opacity(canPlay ? 1 : 0.45)
++            .accessibilityLabel("随机播放")
++
++            Button(action: onPlay) {
++                HStack(spacing: 8) {
++                    Image(systemName: "play.fill")
++                        .font(.system(size: 18, weight: .bold))
++                    Text("播放")
++                        .font(.system(size: 17, weight: .semibold))
++                }
++                .foregroundStyle(.black)
++                .frame(maxWidth: .infinity)
++                .frame(height: 54)
++                .background(Color.white, in: Capsule())
++            }
++            .buttonStyle(.plain)
++            .disabled(!canPlay)
++            .opacity(canPlay ? 1 : 0.45)
++            .accessibilityLabel("播放全部")
++
++            Button(action: onToggleSaved) {
++                Image(systemName: isSaved ? "checkmark" : "plus")
++                    .font(.system(size: 19, weight: .semibold))
++                    .foregroundStyle(.white)
++                    .frame(width: 54, height: 54)
++                    .compatGlass(interactive: true, in: Circle())
++            }
++            .buttonStyle(.plain)
++            .disabled(!canSave)
++            .opacity(canSave ? 1 : 0.45)
++            .accessibilityLabel(isSaved ? "已收藏" : "收藏")
++        }
++        .padding(.horizontal, 20)
++        .padding(.top, 16)
++        .padding(.bottom, 6)
++    }
++
++    // MARK: - 顶部玻璃按钮与粘性顶栏
++
++    private func topChrome(safeTop: CGFloat, heroHeight: CGFloat) -> some View {
++        let showsBar = -scrollOffset > max(0, heroHeight - 150)
++        return ZStack(alignment: .bottom) {
++            if showsBar {
++                Rectangle()
++                    .fill(.ultraThinMaterial)
++                    .overlay(Color.black.opacity(0.28))
++                    .frame(height: safeTop + 52)
++                    .transition(.opacity)
++                Text(title)
++                    .font(.system(size: 16, weight: .semibold))
++                    .foregroundStyle(.white)
++                    .lineLimit(1)
++                    .padding(.horizontal, 64)
++                    .frame(height: 52)
++                    .transition(.opacity)
++            }
++            HStack(spacing: 0) {
++                Button { dismiss() } label: {
++                    Image(systemName: "chevron.left")
++                        .font(.system(size: 17, weight: .semibold))
++                        .foregroundStyle(.white)
++                        .frame(width: 44, height: 44)
++                        .compatGlass(interactive: true, in: Circle())
++                }
++                .buttonStyle(.plain)
++                .accessibilityLabel("返回")
++                Spacer(minLength: 8)
++                HStack(spacing: 0) {
++                    if let shareURL {
++                        ShareLink(item: shareURL) {
++                            Image(systemName: "square.and.arrow.up")
++                                .font(.system(size: 17, weight: .semibold))
++                                .foregroundStyle(.white)
++                                .frame(width: 44, height: 44)
++                        }
++                        .accessibilityLabel("分享")
++                    }
++                    moreMenu
++                }
++                .frame(height: 44)
++                .compatGlass(interactive: true, in: Capsule())
++            }
++            .padding(.horizontal, 12)
++            .frame(height: 52)
++        }
++        .frame(height: safeTop + 52, alignment: .bottom)
++        .animation(.easeInOut(duration: 0.2), value: showsBar)
++    }
++
++    @ViewBuilder
++    private var moreMenu: some View {
++        let base = Menu {
++            moreItems()
++        } label: {
++            Image(systemName: "ellipsis")
++                .font(.system(size: 17, weight: .semibold))
++                .foregroundStyle(.white)
++                .frame(width: 44, height: 44)
++        }
++        .accessibilityLabel("更多操作")
++        if let platformPage {
++            base.preparesPlatforms(of: platformPage)
++        } else {
++            base
++        }
++    }
++
++    // MARK: - 悬浮底栏
++
++    private var bottomBar: some View {
++        HStack(spacing: 8) {
++            Button { player.showNowPlaying = true } label: {
++                Image(systemName: "quote.bubble")
++                    .font(.system(size: 18, weight: .semibold))
++                    .foregroundStyle(.white)
++                    .frame(width: 52, height: 52)
++                    .compatGlass(interactive: true, in: Circle())
++            }
++            .buttonStyle(.plain)
++            .accessibilityLabel("歌词")
++
++            IOSMiniPlayerBar(presentation: .legacyOverlay, transitionNamespace: transitionNamespace)
++                .frame(maxWidth: .infinity)
++
++            Button { openSearchTab?() } label: {
++                Image(systemName: "magnifyingglass")
++                    .font(.system(size: 18, weight: .semibold))
++                    .foregroundStyle(.white)
++                    .frame(width: 52, height: 52)
++                    .compatGlass(interactive: true, in: Circle())
++            }
++            .buttonStyle(.plain)
++            .accessibilityLabel("搜索")
++        }
++        .padding(.horizontal, 12)
++        .padding(.vertical, 6)
++    }
++}
++#endif
+diff --git a/Sources/Coda/Features/Detail/AlbumDetailView.swift b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+index cca67bb..2e1c06f 100644
+--- a/Sources/Coda/Features/Detail/AlbumDetailView.swift
++++ b/Sources/Coda/Features/Detail/AlbumDetailView.swift
+@@ -81,7 +81,16 @@ struct AlbumDetailView: View {
+         }
+     }
+ 
++    @ViewBuilder
+     private var onlineContent: some View {
++        #if os(iOS)
++        if phoneLayout.isEnabled { amContent } else { onlineSplitContent }
++        #else
++        onlineSplitContent
++        #endif
++    }
++
++    private var onlineSplitContent: some View {
+         Group {
+             if let album {
+                 SongCollectionSplitPage {
+@@ -252,24 +261,123 @@ struct AlbumDetailView: View {
+                 .accessibilityIdentifier("albumMoreActions")
+             }
+         }
+-        .sheet(isPresented: $showFullDescription) {
+-            NavigationStack {
+-                ScenePreservingScrollView {
+-                    Text(album.description ?? "").padding(Theme.Spacing.phonePage)
++        .sheet(isPresented: $showFullDescription) { descriptionSheet(album) }
++    }
++
++    private func descriptionSheet(_ album: AlbumDetail) -> some View {
++        NavigationStack {
++            ScenePreservingScrollView {
++                Text(album.description ?? "").padding(Theme.Spacing.phonePage)
++            }
++            .navigationTitle("专辑简介")
++            #if os(iOS)
++            .navigationBarTitleDisplayMode(.inline)
++            #endif
++            .toolbar {
++                ToolbarItem(placement: .confirmationAction) {
++                    Button("完成") { showFullDescription = false }
+                 }
+-                .navigationTitle("专辑简介")
+-                #if os(iOS)
+-                .navigationBarTitleDisplayMode(.inline)
+-                #endif
+-                .toolbar {
+-                    ToolbarItem(placement: .confirmationAction) {
+-                        Button("完成") { showFullDescription = false }
++            }
++        }
++    }
++
++    #if os(iOS)
++    /// iPhone：AM iOS 26 版式（全出血头图 + 玻璃三钮 + 纯序号列表 + 悬浮底栏）。
++    @ViewBuilder
++    private var amContent: some View {
++        if let album {
++            AMDetailPage(
++                artworkURL: album.picUrl,
++                motionTrack: tracks.first,
++                title: album.name,
++                subtitle: album.artist?.name ?? String(localized: "专辑"),
++                avatarURL: album.artist?.picUrl,
++                metadataText: album.publishTime > 0 ? "\(tracks.count) 首歌曲 · \(totalDuration) · \(Formatters.date(fromMS: album.publishTime))" : "\(tracks.count) 首歌曲 · \(totalDuration)",
++                artistID: album.artist?.id,
++                shareURL: album.picUrl.flatMap { URL(string: $0) },
++                canPlay: !displayedTracks.isEmpty,
++                isSaved: isSubscribed,
++                canSave: provider.supports(.collectionAlbums) && account.isLoggedIn(on: provider) && !isLoading,
++                platformPage: page(album),
++                onPlay: {
++                    player.play(tracks: displayedTracks, source: .album(albumID),
++                                context: .album(id: albumID, name: album.name))
++                },
++                onShuffle: {
++                    player.play(tracks: displayedTracks.shuffled(), source: .album(albumID),
++                                context: .album(id: albumID, name: album.name))
++                },
++                onToggleSaved: toggleSubscribe,
++                moreItems: { albumMoreItems(album) },
++                rows: { albumRows(album) }
++            )
++            .sheet(isPresented: $showFullDescription) { descriptionSheet(album) }
++        } else if isLoading {
++            AMDetailPage(artworkURL: nil, motionTrack: nil, title: "", subtitle: "", avatarURL: nil,
++                         metadataText: "", onPlay: {}, onShuffle: {}, onToggleSaved: {},
++                         moreItems: { EmptyView() },
++                         rows: { MusicLibraryLoadingView(rowsPerColumn: 6, scrollsHorizontally: false) })
++        } else {
++            ScenePreservingScrollView {
++                VStack(alignment: .leading, spacing: Theme.Spacing.section) {
++                    if let errorMessage {
++                        ErrorStateView(message: errorMessage) { Task { await load() } }
++                            .frame(minHeight: 400)
++                    }
++                    PlayerClearanceSpacer()
++                }
++            }
++        }
++    }
++
++    @ViewBuilder
++    private func albumRows(_ album: AlbumDetail) -> some View {
++        if displayedTracks.isEmpty && !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++            EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
++                           subtitle: "试试其他歌名、歌手或专辑")
++                .frame(minHeight: 180)
++        } else if !displayedTracks.isEmpty {
++            TrackListView(tracks: displayedTracks, style: .albumTrack, showsRowSeparators: true,
++                          source: .album(albumID), context: .album(id: albumID, name: album.name))
++        }
++        if !otherAlbums.isEmpty {
++            VStack(alignment: .leading, spacing: Theme.Spacing.section) {
++                SectionHeader(title: "该歌手的其他专辑")
++                    .padding(.horizontal, Theme.Layout.contentInset)
++                    .padding(.top, Theme.Spacing.control)
++
++                ProfileDetailCoverShelf(itemCount: otherAlbums.count, resetKey: albumID, loading: otherAlbumLoading) { visibleCount in
++                    ForEach(otherAlbums.prefix(visibleCount)) { item in
++                        NavigationLink(value: Destination.album(item.id)) {
++                            CoverCardBody(coverURL: item.picUrl?.resizedImageURL(384),
++                                          title: item.name,
++                                          subtitle: Formatters.date(fromMS: item.publishTime))
++                        }
++                        .buttonStyle(.interactiveCard)
+                     }
+                 }
+             }
+         }
+     }
+ 
++    @ViewBuilder
++    private func albumMoreItems(_ album: AlbumDetail) -> some View {
++        if let artist = album.artist {
++            NavigationLink(value: Destination.artist(artist.id)) {
++                Label("查看歌手", systemImage: "person.fill")
++            }
++        }
++        if let description = album.description, !description.isEmpty {
++            Button { showFullDescription = true } label: {
++                Label("专辑简介", systemImage: "text.alignleft")
++            }
++        }
++        PlatformPageMenu(page: page(album), replace: replaceDestination)
++        DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)",
++                                 name: album.name, menuPresentation: true)
++    }
++    #endif
++
+     private var totalDuration: String {
+         let totalMS = tracks.reduce(into: 0) { $0 += $1.durationMS }
+         return Formatters.longDuration(TimeInterval(totalMS) / 1000)
+diff --git a/Sources/Coda/Features/Detail/PlaylistDetailView.swift b/Sources/Coda/Features/Detail/PlaylistDetailView.swift
+index f3d9966..b59b683 100644
+--- a/Sources/Coda/Features/Detail/PlaylistDetailView.swift
++++ b/Sources/Coda/Features/Detail/PlaylistDetailView.swift
+@@ -194,6 +194,15 @@ struct PlaylistDetailView: View {
+ 
+     @ViewBuilder
+     private var onlineContent: some View {
++        #if os(iOS)
++        if phoneLayout.isEnabled { amContent } else { onlineSplitContent }
++        #else
++        onlineSplitContent
++        #endif
++    }
++
++    @ViewBuilder
++    private var onlineSplitContent: some View {
+         Group {
+             if let detail = displayedDetail {
+                 let filteredTracks = model.loadedScope == account.offlineScope ? model.filteredTracks : []
+@@ -289,6 +298,84 @@ struct PlaylistDetailView: View {
+         #endif
+     }
+ 
++    #if os(iOS)
++    /// iPhone：AM iOS 26 版式（全出血头图 + 玻璃三钮 + 纯序号列表 + 悬浮底栏）。
++    @ViewBuilder
++    private var amContent: some View {
++        if let detail = displayedDetail {
++            let filteredTracks = model.loadedScope == account.offlineScope ? model.filteredTracks : []
++            AMDetailPage(
++                artworkURL: amArtworkURL(detail),
++                motionTrack: filteredTracks.first,
++                title: detail.name,
++                subtitle: detail.creator?.nickname ?? provider.name,
++                avatarURL: detail.creator?.avatarUrl,
++                metadataText: detail.playCount > 0
++                    ? String(localized: "\(detail.trackCount) 首歌曲 · \(Formatters.playCount(detail.playCount)) 次播放")
++                    : String(localized: "\(detail.trackCount) 首歌曲"),
++                showsHeartBadge: isLikedPlaylist,
++                shareURL: amArtworkURL(detail).flatMap { URL(string: $0) },
++                canPlay: !playable.isEmpty,
++                isSaved: detail.subscribed || isOwnPlaylist,
++                canSave: canSubscribe(detail),
++                onPlay: {
++                    player.play(tracks: playable, source: detail.playSource,
++                                context: .playlist(id: playlistID, name: detail.name))
++                },
++                onShuffle: {
++                    player.play(tracks: playable.shuffled(), source: detail.playSource,
++                                context: .playlist(id: playlistID, name: detail.name))
