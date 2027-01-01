@@ -1,0 +1,400 @@
+diff --git a/Sources/Coda/Features/Detail/AMDetailBackdrop.swift b/Sources/Coda/Features/Detail/AMDetailBackdrop.swift
+index 111415b..cee5fbd 100644
+--- a/Sources/Coda/Features/Detail/AMDetailBackdrop.swift
++++ b/Sources/Coda/Features/Detail/AMDetailBackdrop.swift
+@@ -20,10 +20,14 @@ private final class AMBackdropBox: NSObject {
+ enum AMCoverBackdropEngine {
+     private static let refW: Double = 1179.0
+     private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+-    /// 头图高度占页宽的比例，与 `AMDetailPage` 的头图一致。
+-    static let heroRatio: Double = 1.08
+-    /// 背景取封面的中段：放大到 1.9 倍页宽，中心落在头图以下可见区的中点。
+-    private static let zoomSide: Double = 1.9
++    /// 头图高度占页宽的比例：封面一路铺到操作排后面（AM 式），底边靠长渐变融进背景。
++    static let heroRatio: Double = 1.42
++    /// 压底标题块顶边占页宽的比例（AM：标题压在封面底边渐变里）。
++    static let titleTopRatio: Double = 1.06
++    /// 头图底边渐变起点（占头图高度）：此前不透明，此后渐隐到同源背景。
++    static let heroFadeStart: Double = 0.62
++    /// 背景与头图同几何：封面按页宽 1.0 倍顶对齐，不再同心放大过头。
++    private static let zoomSide: Double = 1.0
+     /// 低频域扭曲幅度（参考坐标）。
+     private static let warpAmplitude: Double = 0.085
+ 
+@@ -65,14 +69,6 @@ enum AMCoverBackdropEngine {
+         0.2126 * r + 0.7152 * g + 0.0722 * b
+     }
+ 
+-    @inline(__always)
+-    private static func reflectSampleIndex(_ i: Int, _ size: Int) -> Int {
+-        let period = 2 * (size - 1)
+-        if period <= 0 { return 0 }
+-        let m = ((i % period) + period) % period
+-        return m < size ? m : period - m
+-    }
+-
+     @inline(__always)
+     private static func mirrorConvIndex(_ i: Int, _ size: Int) -> Int {
+         if i < 0 { return -i }
+@@ -190,11 +186,10 @@ enum AMCoverBackdropEngine {
+         srcCtx.interpolationQuality = .high
+         srcCtx.draw(cgImage, in: CGRect(x: 0, y: 0, width: srcSide, height: srcSide))
+ 
+-        let heroHeight = heroRatio * refW
+-        let pageHeight = safeAspect * refW
+         let side = zoomSide * refW
+         let leftX = refW * 0.5 - side * 0.5
+-        let topY = (heroHeight + pageHeight) * 0.5 - side * 0.5
++        // 与头图同锚点：顶对齐。封面方图以下的行用 clamp 向下延展，颜色连续不断缝。
++        let topY = 0.0
+         let warp = warpAmplitude * refW
+         let twoPi = 2.0 * Double.pi
+ 
+@@ -211,14 +206,17 @@ enum AMCoverBackdropEngine {
+                                 + 0.5 * cos(twoPi * (u * 1.9 + v * 0.7) + warpPhase * 2.1))
+                 let sx = (xr + dx - leftX) * Double(srcSide) / side
+                 let sy = (yr + dy - topY) * Double(srcSide) / side
+-                let x0 = Int(sx.rounded(.down))
+-                let y0 = Int(sy.rounded(.down))
+-                let fx = sx - Double(x0)
+-                let fy = sy - Double(y0)
+-                let row0 = reflectSampleIndex(y0, srcSide) * srcSide
+-                let row1 = reflectSampleIndex(y0 + 1, srcSide) * srcSide
+-                let col0 = reflectSampleIndex(x0, srcSide)
+-                let col1 = reflectSampleIndex(x0 + 1, srcSide)
++                // clamp 而非镜像反射：方图以下取底边行向下延展，缝两侧颜色同源连续。
++                let cx = min(max(sx, 0), Double(srcSide - 1))
++                let cy = min(max(sy, 0), Double(srcSide - 1))
++                let x0 = Int(cx.rounded(.down))
++                let y0 = Int(cy.rounded(.down))
++                let fx = cx - Double(x0)
++                let fy = cy - Double(y0)
++                let row0 = y0 * srcSide
++                let row1 = min(y0 + 1, srcSide - 1) * srcSide
++                let col0 = x0
++                let col1 = min(x0 + 1, srcSide - 1)
+                 let p00 = (row0 + col0) * 4, p10 = (row0 + col1) * 4
+                 let p01 = (row1 + col0) * 4, p11 = (row1 + col1) * 4
+                 let w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy)
+@@ -235,105 +233,32 @@ enum AMCoverBackdropEngine {
+                                     sigmaX: 0.110 * Double(w), sigmaY: 0.135 * Double(w))
+ 
+         let pixelCount = w * h
+-        var lin = [Double](repeating: 0, count: pixelCount * 3)
+-        var sumR = 0.0, sumG = 0.0, sumB = 0.0
+-        for p in 0..<pixelCount {
+-            let o = p * 3
+-            let r = srgbToLinear(blurred[o]), g = srgbToLinear(blurred[o + 1]), b = srgbToLinear(blurred[o + 2])
+-            lin[o] = r; lin[o + 1] = g; lin[o + 2] = b
+-            sumR += r; sumG += g; sumB += b
+-        }
+-        let nD = Double(max(pixelCount, 1))
+-        let fR = sumR / nD, fG = sumG / nD, fB = sumB / nD
+-        // 锚定色相方向：场均值加饱和。
+-        let fL = luminance(fR, fG, fB)
+-        let aR = max(fL + 1.5 * (fR - fL), 0.0)
+-        let aG = max(fL + 1.5 * (fG - fL), 0.0)
+-        let aB = max(fL + 1.5 * (fB - fL), 0.0)
+-        let aDirL = max(luminance(aR, aG, aB), 1e-6)
+-        let aDir = (aR / aDirL, aG / aDirL, aB / aDirL)
+-
++        // 只轻微提饱和：不做借色、不做亮度包络。缝两侧必须保持封面本色，
++        // 任何把背景压成平涂暗带的处理都会重新制造「巨缝」。
+         var linSat = [Double](repeating: 0, count: pixelCount * 3)
+         for p in 0..<pixelCount {
+             let o = p * 3
+-            let r = lin[o], g = lin[o + 1], b = lin[o + 2]
+-            let mx = max(r, max(g, b)), mn = min(r, min(g, b))
+-            let satScore = mx > 0 ? (mx - mn) / (mx + 1e-6) : 0
+-            // 低饱和灰黑区向封面主色方向借色，鲜艳区保持自己的色相。
+-            let t = smoothstep(0.14, 0.48, satScore)
+-            let localW = 0.12 + (0.92 - 0.12) * t
+-            let lum = max(luminance(r, g, b), 1e-6)
+-            let dR = localW * (r / lum) + (1.0 - localW) * aDir.0
+-            let dG = localW * (g / lum) + (1.0 - localW) * aDir.1
+-            let dB = localW * (b / lum) + (1.0 - localW) * aDir.2
+-            let norm = max(luminance(dR, dG, dB), 1e-5)
+-            let mr = dR / norm * lum, mg = dG / norm * lum, mb = dB / norm * lum
+-            let lm = luminance(mr, mg, mb)
+-            let sr = max(lm + 1.28 * (mr - lm), 0)
+-            let sg = max(lm + 1.28 * (mg - lm), 0)
+-            let sb = max(lm + 1.28 * (mb - lm), 0)
+-            let l0 = luminance(sr, sg, sb) + 1e-6
+-            let inv = 1.0 / (1.0 + 3.1 * l0)
+-            linSat[o] = sr * inv; linSat[o + 1] = sg * inv; linSat[o + 2] = sb * inv
+-        }
+-
+-        // 平滑亮度包络：头图下方最亮（操作排与列表区），向页底渐暗托住悬浮底栏。
+-        let lTop = 0.028, lMid = 0.064, lBot = 0.033
+-        var targetRow = [Double](repeating: 0, count: h)
+-        for y in 0..<h {
+-            let yr = (Double(y) + 0.5) / k
+-            let toMid = smoothstep(0, heroHeight * 0.5, yr)
+-            let toBot = smoothstep(heroHeight - 180, refW * 2.05, yr)
+-            let upper = lTop + (lMid - lTop) * toMid
+-            var tl = upper + (lBot - upper) * toBot
+-            tl *= (1.0 - 0.24 * (1.0 - smoothstep(40, 250, yr)))
+-            targetRow[y] = tl
+-        }
+-
+-        var lumE = [Double](repeating: 0, count: pixelCount)
+-        for p in 0..<pixelCount {
+-            let o = p * 3
+-            lumE[p] = luminance(linSat[o], linSat[o + 1], linSat[o + 2])
+-        }
+-
+-        let block = 8
+-        let gw = max(8, w / block), gh = max(8, h / block)
+-        var grid = [Double](repeating: 0, count: gw * gh)
+-        for gy in 0..<gh {
+-            let y0 = gy * block, y1 = min(h, y0 + block)
+-            for gx in 0..<gw {
+-                let x0 = gx * block, x1 = min(w, x0 + block)
+-                var s = 0.0
+-                for yy in y0..<y1 { for xx in x0..<x1 { s += lumE[yy * w + xx] } }
+-                grid[gy * gw + gx] = s / Double(max(1, (y1 - y0) * (x1 - x0)))
+-            }
++            let r = srgbToLinear(blurred[o]), g = srgbToLinear(blurred[o + 1]), b = srgbToLinear(blurred[o + 2])
++            let lm = max(luminance(r, g, b), 1e-6)
++            linSat[o] = max(lm + 1.12 * (r - lm), 0)
++            linSat[o + 1] = max(lm + 1.12 * (g - lm), 0)
++            linSat[o + 2] = max(lm + 1.12 * (b - lm), 0)
+         }
+-        let gridBlur = separableBlur(grid, width: gw, height: gh, channels: 1,
+-                                     sigmaX: 0.16 * Double(gw), sigmaY: 0.16 * Double(gw))
++        let heroBottom = heroRatio * refW
+ 
+         var outBytes = [UInt8](repeating: 255, count: pixelCount * 4)
+         var bR = 0.0, bG = 0.0, bB = 0.0, bN = 0
+         for y in 0..<h {
+-            let targetL = targetRow[y]
+-            let gyPos = (Double(y) + 0.5) / Double(block) - 0.5
+-            let fy = gyPos - floor(gyPos)
+-            let gyA = min(max(Int(floor(gyPos)), 0), gh - 1), gyB = min(gyA + 1, gh - 1)
++            // 只在头图底边以下向页底 gentle 压暗托住悬浮底栏；缝附近不压，保证连续。
++            let yr = (Double(y) + 0.5) / k
++            let dim = 1.0 - 0.30 * smoothstep(heroBottom, refW * 2.05, yr)
+             for x in 0..<w {
+-                let gxPos = (Double(x) + 0.5) / Double(block) - 0.5
+-                let fx = gxPos - floor(gxPos)
+-                let gxA = min(max(Int(floor(gxPos)), 0), gw - 1), gxB = min(gxA + 1, gw - 1)
+-                let l00 = gridBlur[gyA * gw + gxA], l10 = gridBlur[gyA * gw + gxB]
+-                let l01 = gridBlur[gyB * gw + gxA], l11 = gridBlur[gyB * gw + gxB]
+-                let lSmooth = l00 * (1 - fx) * (1 - fy) + l10 * fx * (1 - fy) + l01 * (1 - fx) * fy + l11 * fx * fy
+-
+                 let idx = y * w + x, o = idx * 3
+                 let r = linSat[o], g = linSat[o + 1], b = linSat[o + 2]
+                 let lum = luminance(r, g, b)
+-                let ratio = (lum + 1e-6) / (lSmooth + 1e-5)
+-                let lNew = targetL * pow(ratio, 0.62)
+-                let lcap = targetL * 2.2
+-                let knee = 0.68 * lcap, span = max(lcap - knee, 1e-5)
+-                let lOut = lNew <= knee ? lNew : knee + span * pow((lNew - knee) / span, 0.42)
++                let l0 = lum * dim
++                let knee = 0.62, span = 0.38
++                let lOut = l0 <= knee ? l0 : knee + span * pow((l0 - knee) / span, 0.5)
+                 let gain = lOut / max(lum, 1e-7)
+                 let sr = linearToSrgb(r * gain), sg = linearToSrgb(g * gain), sb = linearToSrgb(b * gain)
+                 let hash = (idx &* 2654435761) & 1023
+@@ -393,11 +318,13 @@ actor AMCoverBackdropProvider {
+     }
+ }
+ 
+-/// B 呼吸放大封面背景：同心放大 + 重模糊 + 慢域扭曲（变体交叉淡入淡出）+ 呼吸光晕。
++/// B 呼吸放大封面背景：与头图同几何同源 + 重模糊 + 慢域扭曲（变体交叉淡入淡出）+ 呼吸光晕。
++/// 慢缩放由页面统一驱动（`zoom`，顶锚），保证头图与背景在缝处始终对齐。
+ struct AMBreathingBackdrop: View {
+     let artworkURL: URL?
+     /// 整页高度 ÷ 页宽（含安全区）。
+     let aspect: CGFloat
++    var zoom: CGFloat = 1.0
+ 
+     @State private var result: AMBackdropResult?
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+@@ -425,7 +352,7 @@ struct AMBreathingBackdrop: View {
+                             }
+                         }
+                         .frame(width: proxy.size.width, height: proxy.size.height)
+-                        .scaleEffect(1.0 + 0.03 * (1.0 - cos(time * 2.0 * Double.pi / 9.0)) * 0.5)
++                        .scaleEffect(zoom, anchor: .top)
+                         .overlay { breathingGlow(time: time) }
+                         .clipped()
+                     }
+diff --git a/Sources/Coda/Features/Detail/AMDetailHeroMedia.swift b/Sources/Coda/Features/Detail/AMDetailHeroMedia.swift
+index 8fc7e88..9ee4036 100644
+--- a/Sources/Coda/Features/Detail/AMDetailHeroMedia.swift
++++ b/Sources/Coda/Features/Detail/AMDetailHeroMedia.swift
+@@ -2,8 +2,9 @@
+ import AVFoundation
+ import SwiftUI
+ 
+-/// 头图媒体：梯队 1 = AM 动态封面（1:1 mp4 静音循环 + 慢缩放），梯队 2 = 清晰静态封面 + 自研慢缩放。
+-/// 裁切自然：两档都按 aspectFill 铺满头图框，慢缩放以顶边为锚点，不做完美居中硬切。
++/// 头图媒体：梯队 1 = AM 动态封面（1:1 mp4 静音循环），梯队 2 = 清晰静态封面。
++/// 裁切自然：两档都按 aspectFill 铺满头图框。慢缩放的 scaleEffect 由 `AMDetailPage`
++/// 统一施加（头图与背景同参数、同顶锚），此处不再自带缩放，避免缝两侧错位滑动。
+ struct AMHeroMedia: View {
+     let artworkURL: URL?
+     let motion: MotionCover?
+@@ -11,7 +12,6 @@ struct AMHeroMedia: View {
+     let isActive: Bool
+ 
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+-    @State private var zoomed = false
+ 
+     var body: some View {
+         ZStack {
+@@ -24,15 +24,8 @@ struct AMHeroMedia: View {
+             }
+         }
+         .frame(maxWidth: .infinity, maxHeight: .infinity)
+-        .scaleEffect(zoomed ? 1.07 : 1.02, anchor: .top)
+         .clipped()
+         .animation(.easeInOut(duration: 0.45), value: motion?.url)
+-        .onAppear { startZoom() }
+-    }
+-
+-    private func startZoom() {
+-        guard !reduceMotion else { return }
+-        withAnimation(.easeInOut(duration: 15).repeatForever(autoreverses: true)) { zoomed = true }
+     }
+ }
+ 
+diff --git a/Sources/Coda/Features/Detail/AMDetailPage.swift b/Sources/Coda/Features/Detail/AMDetailPage.swift
+index 80401fe..31289cd 100644
+--- a/Sources/Coda/Features/Detail/AMDetailPage.swift
++++ b/Sources/Coda/Features/Detail/AMDetailPage.swift
+@@ -83,6 +83,7 @@ struct AMDetailPage<More: View, Rows: View>: View {
+     @StateObject private var motion = MotionCoverModel()
+     @State private var scrollOffset: CGFloat = 0
+     @State private var chromeToken = UUID()
++    @State private var zoomed = false
+ 
+     init(artworkURL: String?,
+          motionTrack: Track?,
+@@ -130,34 +131,42 @@ struct AMDetailPage<More: View, Rows: View>: View {
+             let insets = AMWindowInsets.current
+             let bottomGap = max(insets.bottom, 8)
+             let width = max(proxy.size.width, 1)
+-            // 横屏时头图不超过屏高的 92%，竖屏仍是页宽 × 1.08。
++            // 头图一路铺到操作排后面（AM 式），底边长渐变融进同源背景；横屏不超过屏高 92%。
+             let heroHeight = min(width * CGFloat(AMCoverBackdropEngine.heroRatio), proxy.size.height * 0.92)
++            let titleTop = width * CGFloat(AMCoverBackdropEngine.titleTopRatio)
++            let zoom = zoomed ? 1.07 : 1.02
+             ZStack(alignment: .top) {
+                 ScenePreservingScrollView(.vertical, showsIndicators: false) {
+-                    VStack(spacing: 0) {
+-                        hero(width: width, height: heroHeight)
+-                        actionsRow
+-                        rows()
+-                            .environment(\.amDetailRows, true)
+-                            .environment(\.denseTrackRows, true)
+-                            .padding(.top, Theme.Spacing.small)
+-                        // 末行让开悬浮底栏与底部安全区。
+-                        Color.clear.frame(height: AMDetailMetrics.bottomBarHeight + bottomGap + 24)
+-                    }
+-                    .background {
+-                        GeometryReader { geo in
+-                            Color.clear.preference(key: AMScrollOffsetKey.self,
+-                                                   value: geo.frame(in: .named(AMDetailMetrics.scrollSpace)).minY)
++                    ZStack(alignment: .top) {
++                        heroLayer(width: width, height: heroHeight, zoom: zoom)
++                        VStack(spacing: 0) {
++                            Color.clear.frame(height: titleTop)
++                            titleBlock
++                                .padding(.horizontal, 24)
++                            actionsRow
++                            rows()
++                                .environment(\.amDetailRows, true)
++                                .environment(\.denseTrackRows, true)
++                                .padding(.top, Theme.Spacing.small)
++                            // 末行让开悬浮底栏与底部安全区。
++                            Color.clear.frame(height: AMDetailMetrics.bottomBarHeight + bottomGap + 24)
++                        }
++                        .background {
++                            GeometryReader { geo in
++                                Color.clear.preference(key: AMScrollOffsetKey.self,
++                                                       value: geo.frame(in: .named(AMDetailMetrics.scrollSpace)).minY)
++                            }
+                         }
+                     }
+                 }
+                 .coordinateSpace(name: AMDetailMetrics.scrollSpace)
+                 .onPreferenceChange(AMScrollOffsetKey.self) { offset in scrollOffset = offset }
+-                topChrome(safeTop: insets.top, heroHeight: heroHeight)
++                topChrome(safeTop: insets.top, titleTop: titleTop)
+             }
+             .background {
+                 AMBreathingBackdrop(artworkURL: artworkURL?.resizedImageURL(512),
+-                                     aspect: proxy.size.height / width)
++                                     aspect: proxy.size.height / width,
++                                     zoom: zoom)
+             }
+             .overlay(alignment: .bottom) {
+                 bottomBar
+@@ -168,29 +177,45 @@ struct AMDetailPage<More: View, Rows: View>: View {
+         .ignoresSafeArea()
+         .toolbar(.hidden, for: .navigationBar)
+         .environment(\.colorScheme, .dark)
+-        .onAppear { AMDetailChrome.shared.enter(chromeToken) }
++        .onAppear {
++            AMDetailChrome.shared.enter(chromeToken)
++            startZoom()
++        }
+         .onDisappear { AMDetailChrome.shared.leave(chromeToken) }
+         .task(id: motionRequest) { await motion.load(motionEnabled ? motionTrack : nil) }
+     }
+ 
++    /// 头图与背景共用同一条慢缩放（同参数、同顶锚），缝两侧不会错位滑动。
++    private func startZoom() {
++        guard !reduceMotion else { return }
++        withAnimation(.easeInOut(duration: 15).repeatForever(autoreverses: true)) { zoomed = true }
++    }
++
+     // MARK: - 头图
+ 
+-    private func hero(width: CGFloat, height: CGFloat) -> some View {
++    /// AM 式头图：aspectFill 铺满加高的头图框，底边用长渐变遮罩渐隐到同源同几何的模糊背景，
++    /// 没有硬底边、没有黑 scrim 暗带；标题与操作排都压在这段渐变上。
++    private func heroLayer(width: CGFloat, height: CGFloat, zoom: CGFloat) -> some View {
+         ZStack(alignment: .bottom) {
+             AMHeroMedia(artworkURL: artworkURL?.resizedImageURL(1024),
+                         motion: motion.cover,
+                         isActive: height + scrollOffset > 80 && scenePhase == .active)
+                 .frame(width: width, height: height)
+-            LinearGradient(colors: [.clear, Color.black.opacity(0.28), Color.black.opacity(0.72)],
++            // 很轻的可读性压暗，跟头图一起被底边遮罩渐隐，不单独留下暗带硬边。
++            LinearGradient(colors: [.clear, Color.black.opacity(0.22)],
+                            startPoint: .top, endPoint: .bottom)
+-                .frame(width: width, height: height * 0.62)
++                .frame(width: width, height: height * 0.5)
+                 .allowsHitTesting(false)
+-            titleBlock
+-                .padding(.horizontal, 24)
+-                .padding(.bottom, 18)
+         }
+         .frame(width: width, height: height)
+-        .clipped()
++        .mask(
++            LinearGradient(stops: [
++                .init(color: .white, location: 0),
++                .init(color: .white, location: CGFloat(AMCoverBackdropEngine.heroFadeStart)),
++                .init(color: .clear, location: 1)
++            ], startPoint: .top, endPoint: .bottom)
++        )
++        .scaleEffect(zoom, anchor: .top)
+     }
+ 
+     private var titleBlock: some View {
+@@ -295,8 +320,9 @@ struct AMDetailPage<More: View, Rows: View>: View {
+ 
+     // MARK: - 顶部玻璃按钮与粘性顶栏
+ 
+-    private func topChrome(safeTop: CGFloat, heroHeight: CGFloat) -> some View {
+-        let showsBar = -scrollOffset > max(0, heroHeight - 150)
++    private func topChrome(safeTop: CGFloat, titleTop: CGFloat) -> some View {
++        // 标题滚到顶栏底下才出磨砂粘性顶栏（AM 时机）。
++        let showsBar = -scrollOffset > max(0, titleTop - 60)
+         return ZStack(alignment: .bottom) {
+             if showsBar {
+                 Rectangle()
